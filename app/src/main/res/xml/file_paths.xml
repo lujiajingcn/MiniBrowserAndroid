@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 应用专属下载目录（save-web-archive / 视频直链下载） -->
+    <files-path name="downloads" path="downloads/" />
+    <cache-path name="cache" path="." />
+    <!-- 公共下载目录（若用户选择 DownloadManager 写入 Pictures/Download） -->
+    <external-path name="external_downloads" path="." />
+    <!-- getExternalFilesDir()：DownloadManager 的默认落盘位置，必须显式声明才能被 FileProvider 分享 -->
+    <external-files-path name="ext_files" path="." />
+</paths>

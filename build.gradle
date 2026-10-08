@@ -1,0 +1,20 @@
+// 顶层构建文件。
+// 采用经典 buildscript classpath 方式引入 Android Gradle Plugin 与 Kotlin 插件，
+// 依赖来源为 google() / mavenCentral()（均经过本机网络可达），避免依赖 Gradle Plugin Portal。
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.5.0'
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.22'
+    }
+}
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}

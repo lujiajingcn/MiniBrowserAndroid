@@ -1,0 +1,195 @@
+package com.minibrowser.ui
+
+import android.content.Intent
+import android.os.Bundle
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.appcompat.widget.SwitchCompat
+import com.minibrowser.R
+import com.minibrowser.manager.BookmarkManager
+import com.minibrowser.manager.HistoryManager
+import com.minibrowser.manager.SettingsManager
+
+/**
+ * 设置（对应 Electron 版 settings-panel）。
+ * 主题、主页、搜索引擎、会话恢复、新标签打开、下载目录、清除数据、收藏夹导入/导出。
+ */
+class SettingsActivity : AppCompatActivity() {
+
+    private lateinit var settings: SettingsManager
+    private lateinit var bm: BookmarkManager
+    private lateinit var history: HistoryManager
+    private lateinit var homeEdit: EditText
+    private lateinit var dlLabel: TextView
+
+    private lateinit var dirLauncher: ActivityResultLauncher<Intent>
+    private lateinit var importLauncher: ActivityResultLauncher<Intent>
+    private lateinit var exportLauncher: ActivityResultLauncher<Intent>
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_settings)
+        settings = SettingsManager.getInstance(this)
+        bm = BookmarkManager.getInstance(this)
+        history = HistoryManager.getInstance(this)
+
+        homeEdit = findViewById(R.id.setHome)
+        dlLabel = findViewById(R.id.setDlLabel)
+
+        registerLaunchers()
+        setupThemeSpinner()
+        setupEngineSpinner()
+        setupHome()
+        setupSwitches()
+        setupDownloadsDir()
+        setupDataActions()
+    }
+
+    private fun registerLaunchers() {
+        dirLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+            val uri = r.data?.data ?: return@registerForActivityResult
+            // 持久化 tree URI（下次启动自动套用；实际下载仍走 DownloadManager 目录）
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            settings.downloadDir = uri.toString()
+            dlLabel.text = uri.lastPathSegment ?: uri.toString()
+        }
+        importLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+            val uri = r.data?.data ?: return@registerForActivityResult
+            runCatching {
+                contentResolver.openInputStream(uri)?.bufferedReader()?.use { text ->
+                    val added = bm.importFromNetscape(text.readText())
+                    toast("已导入 $added 项收藏")
+                } ?: toast("导入失败")
+            }.onFailure { toast("导入失败") }
+        }
+        exportLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+            val uri = r.data?.data ?: return@registerForActivityResult
+            runCatching {
+                contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { w ->
+                    w.write(bm.exportToNetscape())
+                } ?: toast("导出失败")
+                toast("已导出收藏夹")
+            }.onFailure { toast("导出失败") }
+        }
+    }
+
+    private fun setupThemeSpinner() {
+        val spinner = findViewById<Spinner>(R.id.setTheme)
+        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item,
+            listOf(getString(R.string.theme_system), getString(R.string.theme_light), getString(R.string.theme_dark))
+        ).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+        spinner.setSelection(when (settings.theme) { "light" -> 1; "dark" -> 2; else -> 0 })
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>, view: View, pos: Int, id: Long) {
+                val value = when (pos) { 1 -> "light"; 2 -> "dark"; else -> "system" }
+                // 关键：Spinner 在布局阶段会回调一次 onItemSelected。
+                // 若不判断值是否真的变化就调用 applyTheme() -> recreate()，会形成
+                // recreate -> setSelection -> onItemSelected -> recreate 的死循环。
+                if (value == settings.theme) return
+                settings.theme = value
+                applyTheme()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>) {}
+        }
+    }
+
+    private fun setupEngineSpinner() {
+        val spinner = findViewById<Spinner>(R.id.setEngine)
+        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item,
+            listOf(getString(R.string.engine_bing), getString(R.string.engine_google), getString(R.string.engine_baidu))
+        ).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+        spinner.setSelection(when (settings.searchEngine) { "google" -> 1; "baidu" -> 2; else -> 0 })
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>, view: View, pos: Int, id: Long) {
+                settings.searchEngine = when (pos) { 1 -> "google"; 2 -> "baidu"; else -> "bing" }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>) {}
+        }
+    }
+
+    private fun setupHome() {
+        homeEdit.setText(settings.homeUrl)
+        homeEdit.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) settings.homeUrl = homeEdit.text.toString()
+        }
+    }
+
+    private fun setupSwitches() {
+        val restore = findViewById<SwitchCompat>(R.id.setRestore)
+        restore.isChecked = settings.restoreSession
+        restore.setOnCheckedChangeListener { _, c -> settings.restoreSession = c }
+
+        val newTab = findViewById<SwitchCompat>(R.id.setNewTab)
+        newTab.isChecked = settings.openLinksInNewTab
+        newTab.setOnCheckedChangeListener { _, c -> settings.openLinksInNewTab = c }
+
+        val askSave = findViewById<SwitchCompat>(R.id.setAskSave)
+        askSave.isChecked = settings.askWhereToSave
+        askSave.setOnCheckedChangeListener { _, c -> settings.askWhereToSave = c }
+    }
+
+    private fun setupDownloadsDir() {
+        dlLabel.text = settings.downloadDir.ifEmpty { "默认（应用下载目录）" }
+        findViewById<Button>(R.id.setDlChoose).setOnClickListener {
+            dirLauncher.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))
+        }
+    }
+
+    private fun setupDataActions() {
+        findViewById<Button>(R.id.setClearHistory).setOnClickListener { history.clear(); toast("历史已清除") }
+        findViewById<Button>(R.id.setClearBookmarks).setOnClickListener { bm.clearBookmarks(); toast("收藏已清除") }
+        findViewById<Button>(R.id.setClearAll).setOnClickListener {
+            history.clear(); bm.clearBookmarks(); settings.clearTabs(); toast("已清除全部")
+        }
+
+        findViewById<Button>(R.id.setImport).setOnClickListener {
+            importLauncher.launch(
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "text/html"
+                }
+            )
+        }
+        findViewById<Button>(R.id.setExport).setOnClickListener {
+            exportLauncher.launch(
+                Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "text/html"
+                    putExtra(Intent.EXTRA_TITLE, "mini-browser-bookmarks.html")
+                }
+            )
+        }
+    }
+
+    override fun onPause() {
+        // 用户可能在有焦点的情况下直接返回，这里补一次保存
+        settings.homeUrl = homeEdit.text.toString()
+        super.onPause()
+    }
+
+    private fun applyTheme() {
+        val mode = when (settings.theme) {
+            "light" -> AppCompatDelegate.MODE_NIGHT_NO
+            "dark" -> AppCompatDelegate.MODE_NIGHT_YES
+            else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        }
+        AppCompatDelegate.setDefaultNightMode(mode)
+        recreate()
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+}

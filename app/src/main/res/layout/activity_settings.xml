@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <LinearLayout style="@style/SettingRow">
+            <TextView style="@style/SettingLabel" android:text="@string/setting_theme" />
+            <Spinner android:id="@+id/setTheme" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/SettingRow">
+            <TextView style="@style/SettingLabel" android:text="@string/setting_home" />
+            <EditText
+                android:id="@+id/setHome"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:inputType="textUri"
+                android:textSize="14sp"
+                android:background="@android:color/transparent" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/SettingRow">
+            <TextView style="@style/SettingLabel" android:text="@string/setting_engine" />
+            <Spinner android:id="@+id/setEngine" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/SettingRow">
+            <TextView style="@style/SettingLabel" android:text="@string/setting_restore" />
+            <androidx.appcompat.widget.SwitchCompat android:id="@+id/setRestore" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/SettingRow">
+            <TextView style="@style/SettingLabel" android:text="@string/setting_new_tab" />
+            <androidx.appcompat.widget.SwitchCompat android:id="@+id/setNewTab" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/SettingRow">
+            <TextView style="@style/SettingLabel" android:text="@string/setting_dl_dir" />
+            <Button android:id="@+id/setDlChoose" style="@style/ToolbarButton" android:text="更改…" />
+        </LinearLayout>
+        <TextView android:id="@+id/setDlLabel" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingStart="12dp" android:textSize="12sp" android:textColor="?attr/colorOnSurfaceVariant" />
+
+        <LinearLayout style="@style/SettingRow">
+            <TextView style="@style/SettingLabel" android:text="@string/setting_ask_save" />
+            <androidx.appcompat.widget.SwitchCompat android:id="@+id/setAskSave" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp">
+            <Button android:id="@+id/setClearHistory" style="@style/ToolbarButton" android:text="@string/setting_clear_history" />
+            <Button android:id="@+id/setClearBookmarks" style="@style/ToolbarButton" android:text="@string/setting_clear_bookmarks" />
+            <Button android:id="@+id/setClearAll" style="@style/ToolbarButton" android:text="@string/setting_clear_all" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp">
+            <Button android:id="@+id/setImport" style="@style/ToolbarButton" android:text="@string/setting_import" />
+            <Button android:id="@+id/setExport" style="@style/ToolbarButton" android:text="@string/setting_export" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:padding="12dp"
+            android:textSize="12sp"
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:text="MiniBrowser · 基于 Android WebView 的轻量浏览器（移植自 Electron 版 MiniBrowser）" />
+    </LinearLayout>
+</ScrollView>

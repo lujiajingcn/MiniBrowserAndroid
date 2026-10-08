@@ -1,0 +1,92 @@
+<resources>
+    <string name="app_name">MiniBrowser</string>
+
+    <string name="title_bookmarks">收藏夹</string>
+    <string name="title_history">历史记录</string>
+    <string name="title_settings">设置</string>
+
+    <string name="hint_url">输入网址，例如 example.com</string>
+    <string name="btn_back">后退</string>
+    <string name="btn_forward">前进</string>
+    <string name="btn_reload">刷新</string>
+    <string name="btn_home">主页</string>
+    <string name="btn_go">前往</string>
+    <string name="btn_bookmark">收藏</string>
+    <string name="btn_new_tab">新建标签页</string>
+    <string name="btn_close_tab">关闭标签页</string>
+
+    <string name="menu_bookmarks">收藏夹</string>
+    <string name="menu_history">历史记录</string>
+    <string name="menu_downloads">下载</string>
+    <string name="menu_find">在页面中查找</string>
+    <string name="menu_save_page">保存页面（离线查看）</string>
+    <string name="menu_video_download">下载页面视频</string>
+    <string name="menu_settings">设置</string>
+    <string name="menu_share">分享</string>
+    <string name="menu_new_tab">新建标签页</string>
+
+    <string name="ctx_open_new_tab">在新标签页中打开</string>
+    <string name="ctx_copy_link">复制链接地址</string>
+    <string name="ctx_share_link">分享链接</string>
+
+    <string name="find_prev">上一处</string>
+    <string name="find_next">下一处</string>
+    <string name="find_close">关闭</string>
+    <string name="find_hint">在页面中查找</string>
+
+    <string name="toast_no_video">当前页面未检测到可下载的视频</string>
+    <string name="toast_bookmarked">已收藏</string>
+    <string name="toast_unbookmarked">已取消收藏</string>
+    <string name="toast_already_bookmarked">该地址已在收藏夹中</string>
+    <string name="toast_copied">链接已复制</string>
+    <string name="toast_restore_session_failed">会话恢复失败，已打开主页</string>
+    <string name="toast_save_started">正在保存页面…</string>
+    <string name="toast_save_done">页面已保存</string>
+    <string name="toast_save_failed">保存失败</string>
+    <string name="toast_download_started">已开始下载</string>
+    <string name="toast_video_download_started">视频下载已开始</string>
+    <string name="toast_enter_fullscreen">已切换全屏</string>
+
+    <string name="setting_theme">外观主题</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="theme_light">浅色</string>
+    <string name="theme_dark">深色</string>
+    <string name="setting_home">主页地址</string>
+    <string name="setting_engine">搜索引擎</string>
+    <string name="setting_restore">启动时恢复上次会话</string>
+    <string name="setting_new_tab">链接在新标签页中打开</string>
+    <string name="setting_dl_dir">下载目录</string>
+    <string name="setting_ask_save">下载前询问保存位置</string>
+    <string name="setting_clear_history">清除历史</string>
+    <string name="setting_clear_bookmarks">清除收藏</string>
+    <string name="setting_clear_all">清除全部</string>
+    <string name="setting_import">导入收藏夹…</string>
+    <string name="setting_export">导出收藏夹…</string>
+    <string name="setting_about">关于</string>
+
+    <string name="engine_bing">Bing</string>
+    <string name="engine_google">Google</string>
+    <string name="engine_baidu">百度</string>
+
+    <string name="bm_new_folder">新建文件夹</string>
+    <string name="bm_add_current">收藏当前页</string>
+    <string name="bm_all">全部书签</string>
+    <string name="bm_empty_folder">此文件夹为空</string>
+    <string name="bm_delete_confirm">删除文件夹及其全部内容？</string>
+    <string name="bm_rename">重命名</string>
+    <string name="bm_delete">删除</string>
+    <string name="bm_folder_name">文件夹名称</string>
+    <string name="bm_imported">已导入收藏夹</string>
+
+    <string name="history_empty">暂无记录</string>
+    <string name="history_clear">清空</string>
+
+    <string name="downloads_empty">暂无下载</string>
+    <string name="downloads_clear_done">清除已完成</string>
+
+    <string name="save_html_complete">完整网页（HTML + 资源）</string>
+    <string name="save_mhtml">网页存档（.mhtml 单文件）</string>
+
+    <string name="dl_open">打开</string>
+    <string name="dl_folder">打开文件夹</string>
+</resources>

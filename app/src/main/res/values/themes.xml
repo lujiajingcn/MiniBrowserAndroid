@@ -1,0 +1,10 @@
+<resources>
+    <!-- 单一 DayNight 主题：浅色/深色由 AppCompatDelegate 的 night mode 驱动，
+         布局与代码统一引用 ?attr/colorSurface、?attr/colorOnSurface、?attr/colorPrimary 等。 -->
+    <style name="Theme.MiniBrowser" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/accent</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:windowBackground">?attr/colorSurface</item>
+        <item name="android:colorBackground">?attr/colorSurface</item>
+    </style>
+</resources>

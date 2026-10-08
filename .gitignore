@@ -1,0 +1,43 @@
+# ---- Gradle / Android 构建产物（必须排除，app/build 单目录就有 48M）----
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+# 含本机 Android SDK 绝对路径，各机不同。
+# 注意：注释必须单独占一行——git 的 .gitignore 不支持行内注释（写成
+# `local.properties   # xxx` 会被当成整个文件名模式，永远匹配不到）。
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
+
+# ---- IDE ----
+.idea/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+
+# 本工程的历史构建日志 / 验证输出（临时产物，不是源码）
+build_*.log
+build_log*.txt
+lint_log.txt
+.build-*.txt
+.build-*
+
+# ---- 助手/工具目录 ----
+.workbuddy/
+
+# ---- 签名文件：绝不能提交（泄漏私钥）----
+*.jks
+*.keystore
+keystore.properties
+
+# ---- 注意：gradle/wrapper/ 是**要提交**的（含 gradle-wrapper.properties，
+#      别人 clone 后才能用 ./gradlew 构建）。若将来补上 gradlew / gradle-wrapper.jar
+#      也应提交，不要加进本文件。

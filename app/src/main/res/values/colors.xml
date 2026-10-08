@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 仅保留强调色；其余颜色统一走 Material3 的 ?attr/colorSurface 等。
+         浅色强调蓝、深色强调蓝在 DayNight 下由 Material3 自动适配，这里给一个中性值。 -->
+    <color name="accent">#2563EB</color>
+</resources>
