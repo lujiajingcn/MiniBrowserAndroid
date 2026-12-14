@@ -43,6 +43,7 @@ import com.minibrowser.model.Bookmark
 import com.minibrowser.model.Folder
 import com.minibrowser.web.BrowserWebView
 import com.minibrowser.web.LocalFileKind
+import com.minibrowser.web.MarkdownConverter
 import com.minibrowser.web.hostOf
 import com.minibrowser.web.normalizeUrl
 import org.json.JSONArray
@@ -261,7 +262,8 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     private fun createTab(
         url: String,
         setActive: Boolean = true,
-        localFile: Boolean = false
+        localFile: Boolean = false,
+        convertedHtml: String? = null
     ): BrowserWebView {
         val wv = BrowserWebView(this, this)
         wv.layoutParams = FrameLayout.LayoutParams(
@@ -274,7 +276,13 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         // 默认全站关闭 file: 访问（BrowserWebView 初始化里 allowFileAccess=false）；
         // 只对「打开本地文件」产生的标签单独放开，避免普通网页获得本地文件读取能力。
         if (localFile) wv.settings.allowFileAccess = true
-        wv.loadUrl(if (url.isNotEmpty()) normalizeUrl(url, settings.searchUrl()) else settings.homeUrl)
+        if (convertedHtml != null) {
+            // 内容转换通道（Markdown 等）：加载转换后的 HTML，baseUrl 指向源文件所在目录。
+            val baseUrl = Uri.fromFile(File(url).parentFile ?: cacheDir).toString() + "/"
+            wv.loadConverted(convertedHtml, baseUrl)
+        } else {
+            wv.loadUrl(if (url.isNotEmpty()) normalizeUrl(url, settings.searchUrl()) else settings.homeUrl)
+        }
         if (setActive) setActiveTab(wv)
         else renderTabStrip()
         return wv
@@ -564,9 +572,18 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
             input.use { src -> FileOutputStream(file).use { dst -> src.copyTo(dst) } }
 
             if (kind == LocalFileKind.TAB) {
-                // createTab 的 normalizeUrl 放行 file: 协议；该标签单独放开 allowFileAccess，
-                // file:// 指向本应用私有目录，WebView 可读；其它网页标签仍保持 file: 关闭。
-                createTab(Uri.fromFile(file).toString(), localFile = true)
+                // Markdown 等内容转换格式：读文本 → 转 HTML → 标签内渲染。
+                // 其余类型仍直接 file:// 交给 WebView 原生渲染。
+                if (MarkdownConverter.isConvertible(name)) {
+                    val source = file.readText(Charsets.UTF_8)
+                    val title = MarkdownConverter.guessTitle(source, name)
+                    val html = MarkdownConverter.toHtml(source, title)
+                    createTab(file.absolutePath, localFile = true, convertedHtml = html)
+                } else {
+                    // createTab 的 normalizeUrl 放行 file: 协议；该标签单独放开 allowFileAccess，
+                    // file:// 指向本应用私有目录，WebView 可读；其它网页标签仍保持 file: 关闭。
+                    createTab(Uri.fromFile(file).toString(), localFile = true)
+                }
             } else {
                 val shareUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
                 val intent = Intent(Intent.ACTION_VIEW).apply {

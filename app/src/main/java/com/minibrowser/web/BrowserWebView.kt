@@ -96,6 +96,15 @@ class BrowserWebView(context: android.content.Context, private val host: Host) :
         if (url.isNotEmpty()) loadUrl(url)
     }
 
+    /**
+     * 加载转换后的 HTML（Markdown 等内容转换通道）。
+     * baseUrl 指向源文件所在目录的 file://，使转换结果里的相对图片可解析；
+     * 该标签由「打开本地文件」产生，allowFileAccess 已单独放开，其它标签不受影响。
+     */
+    fun loadConverted(html: String, baseUrl: String) {
+        loadDataWithBaseURL(baseUrl, html, "text/html", "utf-8", null)
+    }
+
     /** 注入视频探测 + 链接拦截脚本，并在每页加载后刷新 MB_OPEN_NEW_TAB 开关。 */
     fun injectDetection(openInNewTab: Boolean) {
         evaluateJavascript("window.MB_OPEN_NEW_TAB = ${if (openInNewTab) "true" else "false"};", null)
