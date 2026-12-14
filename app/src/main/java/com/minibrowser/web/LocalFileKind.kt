@@ -6,18 +6,30 @@ package com.minibrowser.web
  * 与 Electron 版 local-file.js 保持同一份扩展名清单，避免两端行为不一致。
  * 未知扩展名一律走 SYSTEM —— 猜成 TAB 只会得到空白标签，
  * 而系统至少能给出「没有应用可打开」的明确反馈。
+ *
+ * 清单依据 2026-12-14 批量实测（Electron Chromium 逐个 file:// 加载）：
+ * - aac 已移除：实测触发下载，不走 TAB；系统打开时由 mimeOf 给出 audio/aac。
+ * - tsv 已加入：实测为 text/plain 内联；csv 仍下载。
+ * - heic/heif/jxl/tif/tiff 验证未完成，暂不加入。
+ * 注：Android WebView 同为 Chromium 内核，文本/图片渲染行为与实测一致；
+ * 媒体编解码仍受设备能力影响，与 Electron 侧可能不同。
  */
 object LocalFileKind {
     const val TAB = "tab"
     const val SYSTEM = "system"
 
     private val TAB_EXTENSIONS = setOf(
-        // 网页 / 文本
+        // 网页 / 文本（含 2026-12-14 实测通过的各类源码与配置文本）
         "html", "htm", "mhtml", "txt", "text", "md", "markdown", "json", "xml", "log",
-        // 图片
+        "yaml", "yml", "toml", "ini", "conf", "cfg", "env", "properties",
+        "sql", "rst", "tex", "jsonl", "ndjson", "srt", "vtt",
+        "css", "js", "ts", "py", "sh", "c", "cpp", "java", "go", "rs", "kt",
+        "php", "rb", "lua", "tsv",
+        // 图片（apng / jfif / pjpeg / pjp 实测内联）
         "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "avif",
-        // 音频 / 视频（WebView 自带媒体播放器，mp4/webm 支持取决于设备编解码器）
-        "mp3", "wav", "ogg", "m4a", "aac", "flac", "opus",
+        "apng", "jfif", "pjpeg", "pjp",
+        // 音频 / 视频（aac 实测触发下载，已移除；mp4/webm 支持取决于设备编解码器）
+        "mp3", "wav", "ogg", "m4a", "flac", "opus",
         "mp4", "webm", "ogv", "m4v",
         // PDF 不在 WebView 内渲染，单独走 SYSTEM
     )
@@ -68,6 +80,7 @@ object LocalFileKind {
             "wav" -> "audio/wav"
             "ogg" -> "audio/ogg"
             "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
             "mp4" -> "video/mp4"
             "webm" -> "video/webm"
             else -> "*/*"
