@@ -7,6 +7,8 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.os.Bundle
 import android.view.ContextMenu
 import android.view.Menu
@@ -27,6 +29,7 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.minibrowser.R
 import com.minibrowser.download.SourceKind
@@ -39,10 +42,12 @@ import com.minibrowser.manager.SettingsManager
 import com.minibrowser.model.Bookmark
 import com.minibrowser.model.Folder
 import com.minibrowser.web.BrowserWebView
+import com.minibrowser.web.LocalFileKind
 import com.minibrowser.web.hostOf
 import com.minibrowser.web.normalizeUrl
 import org.json.JSONArray
 import java.io.File
+import java.io.FileOutputStream
 
 /**
  * 主浏览器界面（对应 Electron 版 renderer.js + main.js 的外壳部分）。
@@ -74,6 +79,7 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     /** 网页 <input type="file"> 的回调暂存 */
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
+    private lateinit var openFileLauncher: ActivityResultLauncher<Array<String>>
     private lateinit var requestPermissionLauncher: ActivityResultLauncher<String>
 
     data class VideoSource(val url: String, val kind: String)
@@ -107,6 +113,14 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
                 runCatching { WebChromeClient.FileChooserParams.parseResult(r.resultCode, r.data) }.getOrNull()
             } else null
             cb.onReceiveValue(result)
+        }
+        // 打开本地文件：系统文件选择器放开到所有类型，再按扩展名分流。
+        //   可渲染类型（网页/文本/图片/音视频）→ 复制到应用缓存 → file:// 新标签内嵌渲染
+        //   PDF / Office / 电子书 / 压缩包 → 复制到应用缓存 → FileProvider 交系统查看器
+        // 复制一份到 cacheDir 是为了拿到稳定的 Uri：ACTION_OPEN_DOCUMENT 返回的 Uri
+        // 可能只在当前授权周期内有效，直接跨 Activity 交给第三方查看器经常读不到。
+        openFileLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) openLocalFileFromUri(uri)
         }
         requestPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -211,6 +225,7 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
                 add(Menu.NONE, 10, Menu.NONE, "缩小")
                 add(Menu.NONE, 11, Menu.NONE, "重置缩放")
                 add(Menu.NONE, 12, Menu.NONE, R.string.menu_settings)
+                add(Menu.NONE, 13, Menu.NONE, R.string.menu_open_file)
             }
             setOnMenuItemClickListener { item ->
                 when (item.itemId) {
@@ -226,6 +241,7 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
                     10 -> changeZoom(-10)
                     11 -> changeZoom(0)
                     12 -> startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+                    13 -> openFileLauncher.launch(arrayOf("*/*"))
                 }
                 true
             }
@@ -242,7 +258,11 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     }
 
     // ---------------- 标签管理 ----------------
-    private fun createTab(url: String, setActive: Boolean = true): BrowserWebView {
+    private fun createTab(
+        url: String,
+        setActive: Boolean = true,
+        localFile: Boolean = false
+    ): BrowserWebView {
         val wv = BrowserWebView(this, this)
         wv.layoutParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
@@ -251,6 +271,9 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         webContainer.addView(wv)
         tabs.add(wv)
         registerForContextMenu(wv)
+        // 默认全站关闭 file: 访问（BrowserWebView 初始化里 allowFileAccess=false）；
+        // 只对「打开本地文件」产生的标签单独放开，避免普通网页获得本地文件读取能力。
+        if (localFile) wv.settings.allowFileAccess = true
         wv.loadUrl(if (url.isNotEmpty()) normalizeUrl(url, settings.searchUrl()) else settings.homeUrl)
         if (setActive) setActiveTab(wv)
         else renderTabStrip()
@@ -498,6 +521,66 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         startActivity(Intent.createChooser(intent, "分享链接"))
     }
 
+    // ---------------- 打开本地文件 ----------------
+    /**
+     * 从 ACTION_OPEN_DOCUMENT 的 Uri 读取显示名。
+     * DocumentsContract 只接受 document Uri；普通 content Uri 回退到 OpenableColumns 查询。
+     */
+    private fun displayNameOf(uri: Uri): String {
+        val fromContract = runCatching { DocumentsContract.getDocumentName(uri) }.getOrNull()
+        if (!fromContract.isNullOrEmpty()) return fromContract
+        val fromCursor = runCatching {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+            }
+        }.getOrNull()
+        if (!fromCursor.isNullOrEmpty()) return fromCursor
+        return "local-file"
+    }
+
+    /**
+     * 系统文件选择器 → 应用缓存 → 按类型分流：
+     *   TAB    —— 网页/文本/图片/音视频，复制到 cacheDir/localfile 后以 file:// 新标签内嵌渲染；
+     *   SYSTEM —— PDF/Office/电子书/压缩包，FileProvider + ACTION_VIEW 交系统查看器。
+     *
+     * 复制一份到 cacheDir 是为了拿到稳定的 Uri：ACTION_OPEN_DOCUMENT 返回的 Uri
+     * 可能只在当前授权周期内有效，直接跨 Activity 交给第三方查看器经常读不到；
+     * 缓存文件经 FileProvider 暴露即可可靠读取。
+     * 保留原扩展名很关键：WebView 靠扩展名判定 MIME，FileProvider 的 Intent 也要按类型给 mimeType。
+     */
+    private fun openLocalFileFromUri(uri: Uri) {
+        val rawName = displayNameOf(uri)
+        // 去掉路径分隔符与控制字符，保留中文名和扩展名
+        val name = rawName.replace(Regex("[\\\\/\\x00-\\x1f]"), "_").ifEmpty { "local-file" }
+        val stamp = System.currentTimeMillis()
+        try {
+            val kind = LocalFileKind.of(name)
+            val subDir = if (kind == LocalFileKind.TAB) "localfile" else "shared"
+            val dir = File(cacheDir, subDir).apply { mkdirs() }
+            val file = File(dir, "$stamp-$name")
+
+            val input = contentResolver.openInputStream(uri) ?: error("无法读取所选文件")
+            input.use { src -> FileOutputStream(file).use { dst -> src.copyTo(dst) } }
+
+            if (kind == LocalFileKind.TAB) {
+                // createTab 的 normalizeUrl 放行 file: 协议；该标签单独放开 allowFileAccess，
+                // file:// 指向本应用私有目录，WebView 可读；其它网页标签仍保持 file: 关闭。
+                createTab(Uri.fromFile(file).toString(), localFile = true)
+            } else {
+                val shareUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(shareUri, LocalFileKind.mimeOf(name))
+                    addCategory(Intent.CATEGORY_DEFAULT)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(intent, getString(R.string.file_open_with)))
+            }
+        } catch (e: Exception) {
+            toast(getString(R.string.toast_file_open_failed, e.message ?: "未知错误"))
+        }
+    }
+
     // ---------------- 下载面板 ----------------
     private fun showDownloadsSheet() {
         DownloadsSheet(this).show()
@@ -505,7 +588,14 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
 
     // ---------------- 会话持久化 ----------------
     private fun saveSession() {
-        settings.saveTabs(tabs.map { it.tabUrl }.filter { it.isNotEmpty() && it != "about:blank" })
+        val cachePath = cacheDir.absolutePath
+        settings.saveTabs(tabs.map { it.tabUrl }.filter { url ->
+            if (url.isEmpty() || url == "about:blank") return@filter false
+            // 「打开本地文件」的副本落在 cacheDir，系统随时可能清理；写进会话会在下次启动恢复出空白标签。
+            val path = runCatching { Uri.parse(url).path }.getOrNull()
+            if (url.startsWith("file:") && path != null && path.startsWith(cachePath)) return@filter false
+            true
+        })
     }
 
     override fun onPause() {
