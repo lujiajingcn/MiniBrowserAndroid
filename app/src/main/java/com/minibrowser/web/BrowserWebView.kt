@@ -232,6 +232,14 @@ fun normalizeUrl(input: String, searchBase: String = DEFAULT_SEARCH_BASE): Strin
     if (Regex("^(https?://|about:|file:|data:|mailto:)", RegexOption.IGNORE_CASE).containsMatchIn(url)) {
         return url
     }
+    // 其它显式 scheme（ftp://、magnet:、ipfs:// 等）原样保留——补 https:// 会得到
+    // 「https://ftp://host/...」这种无效 URL。但「主机:端口」（localhost:8080、
+    // 127.0.0.1:5000/x）不是 scheme：冒号后是纯数字（可再跟路径）时仍要补 https://
+    val schemeLike = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$", RegexOption.DOT_MATCHES_ALL)
+        .matchEntire(url)
+    if (schemeLike != null && !Regex("^\\d+(/|$)").containsMatchIn(schemeLike.groupValues[2])) {
+        return url
+    }
     // 含点（看起来是域名）或含协议分隔符/路径 -> 补 https://
     if (url.contains(".") || url.contains(":") || url.contains("/")) return "https://$url"
     // 否则当作搜索词

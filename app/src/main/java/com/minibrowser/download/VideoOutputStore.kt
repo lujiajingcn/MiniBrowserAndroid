@@ -89,14 +89,18 @@ object VideoOutputStore {
         val placeholders = ids.joinToString(",") { "?" }
         return runCatching {
             val alive = HashSet<Long>()
-            context.contentResolver.query(
+            // 游标为 null = 校验本身不可用（provider 拒绝/内部错误），必须返回 null
+            // 让调用方保守保留全部；若当成空集，会被解读为「所有条目都已死」，
+            // 一次查询异常就能吞掉全部历史记录。
+            val cursor = context.contentResolver.query(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                 arrayOf(MediaStore.MediaColumns._ID),
                 "${MediaStore.MediaColumns._ID} IN ($placeholders)",
                 ids.map { it.toString() }.toTypedArray(),
                 null
-            )?.use { cursor ->
-                while (cursor.moveToNext()) alive.add(cursor.getLong(0))
+            ) ?: return@runCatching null
+            cursor.use { c ->
+                while (c.moveToNext()) alive.add(c.getLong(0))
             }
             alive
         }.getOrNull()

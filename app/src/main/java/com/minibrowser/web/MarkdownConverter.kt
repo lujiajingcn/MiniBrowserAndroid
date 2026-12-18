@@ -9,7 +9,11 @@ package com.minibrowser.web
  * 输出做了 HTML 转义，避免源文本里的标签被当成 HTML 执行。
  *
  * 为什么不用 JS 库（marked）：Android WebView 内没有现成的 JS 依赖注入链路，
- * 引入 assets/*.js + 等待 load 完成会显著增加复杂度和时序风险；纯 Kotlin 实现可直接单测。
+ * 引入 assets 内的 JS 文件 + 等待 load 完成会显著增加复杂度和时序风险；
+ * 纯 Kotlin 实现可直接单测。
+ * 注意：本注释里不能出现「斜杠接星号」的字面序列——Kotlin 的块注释是**嵌套**的，
+ * 注释里再出现一个开注释序列会让后面的收尾符只关掉内层，整个文件被当注释吞掉
+ * （历史上这里写过 assets 通配符示例，导致「unclosed comment」编译失败）。
  */
 object MarkdownConverter {
 

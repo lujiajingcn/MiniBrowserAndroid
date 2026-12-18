@@ -3,8 +3,10 @@
     <!-- 应用专属下载目录（save-web-archive / 视频直链下载） -->
     <files-path name="downloads" path="downloads/" />
     <cache-path name="cache" path="." />
-    <!-- 公共下载目录（若用户选择 DownloadManager 写入 Pictures/Download） -->
-    <external-path name="external_downloads" path="." />
+    <!-- 公共 Download 目录：DownloadManager 在应用专属目录不可用时的回退落盘位置
+         （Environment.DIRECTORY_DOWNLOADS）。只暴露这一个子目录——path="." 会把
+         整个外部存储根纳入 FileProvider 可分享范围，远超实际需要。 -->
+    <external-path name="external_downloads" path="Download/" />
     <!-- getExternalFilesDir()：DownloadManager 的默认落盘位置，必须显式声明才能被 FileProvider 分享 -->
     <external-files-path name="ext_files" path="." />
 </paths>

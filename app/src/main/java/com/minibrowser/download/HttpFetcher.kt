@@ -195,12 +195,15 @@ object HttpFetcher {
         onCheckpoint: ((Long) -> Unit)? = null
     ): Long {
         var last: Exception? = null
+        // Range/append 允许在尝试之间变化：追加模式失败后降级为整文件重下（见 catch 分支）
+        var rs = rangeStart
+        var ap = append
         for (attempt in 1..attempts) {
             if (isCancelled()) throw DownloadCancelledException()
             if (isPaused()) throw DownloadPausedException()
             try {
                 return downloadOnce(
-                    url, dest, req, rangeStart, rangeEnd, append,
+                    url, dest, req, rs, rangeEnd, ap,
                     onProgress, isCancelled, isPaused, onCheckpoint
                 )
             } catch (e: DownloadCancelledException) {
@@ -212,6 +215,14 @@ object HttpFetcher {
                 last = e
                 // 半截数据不可复用，重下前必须清掉（续传也一并作废）
                 runCatching { dest.delete() }
+                if (ap) {
+                    // ★ 追加模式（断点续传）失败后不能按原断点重试：半成品已被删除，
+                    // 带着原 rangeStart 重试只会取到尾部字节写进空文件；删除若失败
+                    // （文件被占用）则会追加到旧文件后面。两种结果都是缺头（或缺中段）
+                    // 的损坏产物——一律降级为整文件重下（覆盖写，天然截断旧内容）。
+                    rs = null
+                    ap = false
+                }
                 if (attempt < attempts) {
                     Log.w(TAG, "下载第 $attempt/$attempts 次失败，将整段重下：${e.message}")
                     sleepBackoff(attempt)
@@ -246,9 +257,11 @@ object HttpFetcher {
             val input: InputStream = conn.inputStream ?: throw IOException("响应为空（$url）")
             // append 时，本次写入的起点是文件原有长度（= 断点字节数）
             val base = if (append && dest.exists()) dest.length() else 0L
-            // Range 被忽略（返回 200）却要求追加 = 响应体是整段文件，追加必然得到重复内容
-            if (append && ignoredRange) {
-                throw IOException("服务器忽略了 Range，无法续传（HTTP $code）")
+            // 请求了 Range 却返回 200 = 服务器不支持 Range：响应体是整个文件，
+            // 不是请求的字节区间。无论是否追加，落盘都会得到与断点/分片不符的
+            // 产物（追加必然重复内容；覆盖写则拿到错误区段），必须报错。
+            if (ignoredRange) {
+                throw IOException("服务器忽略了 Range 请求（HTTP $code），无法下载指定字节区间")
             }
             var written = 0L
             var lastCheckpoint = 0L

@@ -96,11 +96,21 @@ object VideoDownloadManager {
     private var prefs: SharedPreferences? = null
     private var appContext: Context? = null
 
+    /** 恢复完成闩：[restore] 结束前的 [persist] 一律跳过（见 [init] 与 [persist] 的注释）。 */
+    private val restoreFinished = AtomicBoolean(false)
+
     fun init(context: Context) {
         val app = context.applicationContext
         appContext = app
         prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        restore()
+        // restore() 含 prefs 磁盘读 + MediaStore 批量校验（binder 调用），放主线程会拖慢启动。
+        // 异步化后由 restoreFinished 闩与 persist 互斥：恢复完成前的 persist 一律跳过——
+        // 此时 tasks 里只可能有刚 enqueue 的新任务（恢复合并后的下一次 persist 会把它
+        // 一并写入，不丢），而历史条目在面板上尚不可见、不可能被 forget，跳过不损失任何用户操作。
+        scope.launch {
+            restore()
+            restoreFinished.set(true)
+        }
     }
 
     /** 该 id 是否属于视频任务（下载面板据此分流到本模块）。 */
@@ -136,9 +146,30 @@ object VideoDownloadManager {
     /** 当前全部视频任务（含已完成的历史记录），按时间倒序。 */
     fun snapshot(): List<VideoTask> = tasks.values.sortedByDescending { it.createdAt }
 
-    /** 取消进行中的任务（已完成/失败的取消无效）。 */
+    /**
+     * 取消任务。进行中的任务置取消标志，由管线在下一个检查点自行中止；
+     * [VideoStage.PAUSED] 的任务协程已经退出、没人在轮询标志，必须就地清理。
+     * 已完成/失败/已取消的任务取消无效。
+     */
     fun cancel(id: String) {
         cancelFlags[id]?.set(true)
+        val task = tasks[id] ?: return
+        if (task.stage != VideoStage.PAUSED) return
+        // ★ 暂停态管线的协程早已随 DownloadPausedException 退出，置标志没人消费：
+        // 面板上的「取消」会是死按钮，临时文件还一直占着磁盘。就地清理：
+        // 删掉按任务 id 命名的临时文件、清断点、标 CANCELLED。
+        // （不带 id 的共享临时文件 segment.part / audio-aac.m4a 等不能删——别的任务可能正在用。）
+        appContext?.let { ctx ->
+            val workDir = File(ctx.cacheDir, "video-tmp")
+            for (prefix in listOf("hls-v", "hls-a", "direct")) {
+                for (ext in listOf("mp4", "ts", "part")) {
+                    runCatching { File(workDir, "$prefix-$id.$ext").delete() }
+                }
+            }
+        }
+        pauseFlags.remove(id)
+        resumes.remove(id)
+        update(id) { it.copy(stage = VideoStage.CANCELLED, message = "已取消") }
     }
 
     /**
@@ -217,9 +248,14 @@ object VideoDownloadManager {
 
     /** 仅从面板列表移除（**保留已下载的文件**），与 AppDownloadManager.forget 语义一致。 */
     fun forget(id: String) {
+        // ★ 先置取消标志，且标志条目留给管线退出的 finally 自行清理：进行中的管线
+        // 靠轮询 cancelFlags[id] 决定是否中止；这里若直接把条目 remove，isCancelled
+        // 永远取不到标志而恒为 false——「忘记」一个下载中的任务停不下它，
+        // 它还会继续下载并把成品发布到公共目录。非运行中的任务没有协程要清，直接删。
         cancelFlags[id]?.set(true)
+        val wasRunning = tasks[id]?.running == true
         tasks.remove(id)
-        cancelFlags.remove(id)
+        if (!wasRunning) cancelFlags.remove(id)
         pauseFlags.remove(id)
         resumes.remove(id)
         requests.remove(id)
@@ -480,7 +516,16 @@ object VideoDownloadManager {
         if (Mp4Remuxer.isAudioMp4Compatible(mime)) return audio
         update(id) { it.copy(stage = VideoStage.TRANSCODING, progress = 80, message = "音轨转 AAC") }
         val aac = File(workDir, AUDIO_AAC_TEMP)
-        val ok = MediaTranscoder.transcodeAudioToAac(audio, aac, isCancelled)
+        // 音轨转不出来只降级为「仅视频」，不整单失败（MediaTranscoder 的既定语义）；
+        // 但取消必须原样上抛——降级路径随后还会跑视频转码，那里的取消检查才是正主。
+        val ok = try {
+            MediaTranscoder.transcodeAudioToAac(audio, aac, isCancelled)
+        } catch (e: DownloadCancelledException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "音轨转 AAC 出错，降级为仅视频：${e.message}")
+            false
+        }
         update(id) { it.copy(message = "") }
         if (!ok) Log.w(TAG, "音轨转 AAC 失败，降级为仅视频")
         return if (ok) aac else null
@@ -601,9 +646,11 @@ object VideoDownloadManager {
         // 加密分片的解密结果先落到这里，校验通过后才追加到目标文件
         val plain = File(workDir, "$namePrefix-segment.plain")
 
-        // fMP4 需要先写 init 段（EXT-X-MAP），否则后续分片无法被解析
+        // fMP4 需要先写 init 段（EXT-X-MAP），否则后续分片无法被解析。
+        // ★ 只在全新开始时写：续传（startSegment>0）时 temp 里已含 init 段与已下载分片，
+        // 再追加一遍 init 会在文件中部插入重复的 moov box，后续解析/转封装失败或产出损坏 MP4。
         val initUri = media.segments.firstNotNullOfOrNull { it.initSegmentUri }
-        if (initUri != null) {
+        if (initUri != null && startSegment <= 0) {
             if (isCancelled()) throw DownloadCancelledException()
             if (isPaused()) throw DownloadPausedException()
             fetchVerified(initUri, part, request, null, null, container, isCancelled)
@@ -917,6 +964,9 @@ object VideoDownloadManager {
 
     private fun persist() {
         val p = prefs ?: return
+        // 恢复未完成：跳过写入（见 init 注释——此时 tasks 不含历史条目，写进去会把
+        // KEY_ITEMS 里的历史清单冲掉；恢复结束后的下一次 persist 会带上全量）
+        if (!restoreFinished.get()) return
         val list = snapshot().filter { it.stage == VideoStage.DONE || it.stage == VideoStage.FAILED }
             .take(MAX_PERSISTED)
         val arr = JSONArray()
@@ -940,8 +990,11 @@ object VideoDownloadManager {
      * 恢复上次已完成/失败的任务（进行中的任务不跨进程恢复，与桌面端面板行为一致）。
      *
      * 存活校验分两类：公共条目做**一次**批量 media query（用户可能在相册里删了），
-     * 私有条目直接看文件。这里刻意保持同步：一次 binder 查询与原先逐条 File.exists()
-     * 的开销同级，而异步恢复会与 [persist] 抢 prefs 造成历史记录丢失。
+     * 私有条目直接看文件。
+     *
+     * 由 [init] 异步调用（含磁盘读与 binder 查询，不能阻塞主线程）；与 [persist]
+     * 的 prefs 竞争由 restoreFinished 闩挡住——恢复完成前的 persist 一律跳过，
+     * 彼时 tasks 里只可能有新入队的任务，恢复合并后随下一次 persist 一并写入。
      */
     private fun restore() {
         val context = appContext ?: return

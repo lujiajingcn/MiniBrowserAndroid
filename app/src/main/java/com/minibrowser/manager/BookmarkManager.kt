@@ -191,11 +191,14 @@ class BookmarkManager private constructor(context: Context) {
 
     private fun mergeInto(target: Folder, src: Folder): Int {
         var added = 0
-        val seen = flatten(target).map { it.url }.toSet()
+        // seen 必须随添加更新：导入文件**自身**含重复 URL 时（同一书签被导出工具写了两遍、
+        // 或两份清单合并导入），不更新就会每一条重复都导进去一次
+        val seen = flatten(target).map { it.url }.toMutableSet()
         for (sc in src.children) {
             if (sc is Bookmark) {
                 if (!seen.contains(sc.url)) {
                     target.children.add(Bookmark(id = uuid(), title = sc.title, url = sc.url))
+                    seen.add(sc.url)
                     added++
                 }
             } else if (sc is Folder) {

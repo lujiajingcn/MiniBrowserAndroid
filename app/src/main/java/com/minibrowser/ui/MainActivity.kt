@@ -7,7 +7,6 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
-import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.os.Bundle
 import android.view.ContextMenu
@@ -76,6 +75,18 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
 
     /** 最近一次上报的页面视频源（用于「下载视频」）。 */
     private var lastPageVideos: List<VideoEntry> = emptyList()
+
+    /**
+     * lastPageVideos 的归属 webview：上报天然跨标签，导航/切标签后旧数据不能再被消费。
+     * 与 Electron 版 renderer.js 的 lastPageVideosWv 同一思路。
+     */
+    private var lastPageVideosWv: BrowserWebView? = null
+
+    /** 待消费的「下载视频」请求：页面报告回来即刻消费，不必等满兜底延时。 */
+    private var pendingVideoConsumer: (() -> Unit)? = null
+
+    /** 视频请求序号：连续多次点击「下载视频」时只认最后一次。 */
+    private var videoRequestSeq = 0
 
     /** 网页 <input type="file"> 的回调暂存 */
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -466,17 +477,43 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
 
     private fun requestAndDownloadVideo() {
         val wv = active ?: return
+        val seq = ++videoRequestSeq
+        // 先清旧数据再扫描：报告没回来时得到「没找到视频」，而不是上一页（可能是
+        // 另一个站点）的视频列表
+        clearPageVideos(wv)
         wv.requestVideos()
-        // 等待上报回来（与 Electron 同样的兜底延时）
-        wv.postDelayed({
-            if (lastPageVideos.isEmpty()) {
-                toast(getString(R.string.toast_no_video))
-                return@postDelayed
+        // 报告到达即消费（见 onVideosReported）；500ms 兜底只处理「报告一直不来」
+        pendingVideoConsumer = {
+            if (seq == videoRequestSeq) {
+                pendingVideoConsumer = null
+                consumePageVideos(wv)
             }
-            val allSources = lastPageVideos.flatMap { it.sources }
-            if (lastPageVideos.size > 1 || allSources.size > 1) showVideoPicker(allSources)
-            else downloadSource(pickVideoSource(allSources))
+        }
+        wv.postDelayed({
+            if (seq == videoRequestSeq && pendingVideoConsumer != null) {
+                pendingVideoConsumer = null
+                consumePageVideos(wv)
+            }
         }, 500)
+    }
+
+    /** 消费当前页视频列表：标签已切换/页面已导航/数据不属于这个 webview 时按「无视频」处理。 */
+    private fun consumePageVideos(wv: BrowserWebView) {
+        if (active !== wv || lastPageVideosWv !== wv || lastPageVideos.isEmpty()) {
+            toast(getString(R.string.toast_no_video))
+            return
+        }
+        val allSources = lastPageVideos.flatMap { it.sources }
+        if (lastPageVideos.size > 1 || allSources.size > 1) showVideoPicker(allSources)
+        else downloadSource(pickVideoSource(allSources))
+    }
+
+    /** 清掉指定 webview 上报的视频列表（导航时调用；其它标签的数据不受影响）。 */
+    private fun clearPageVideos(wv: BrowserWebView) {
+        if (lastPageVideosWv === wv) {
+            lastPageVideos = emptyList()
+            lastPageVideosWv = null
+        }
     }
 
     private fun showVideoPicker(sources: List<VideoSource>) {
@@ -532,11 +569,12 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     // ---------------- 打开本地文件 ----------------
     /**
      * 从 ACTION_OPEN_DOCUMENT 的 Uri 读取显示名。
-     * DocumentsContract 只接受 document Uri；普通 content Uri 回退到 OpenableColumns 查询。
+     * 统一走 OpenableColumns 查询：document Uri 与普通 content Uri 都支持。
+     * （旧代码在这里调了框架中不存在的 DocumentsContract.getDocumentName——
+     * Unresolved reference 会让整个工程编译失败；runCatching 只兜运行时异常，
+     * 兜不住编译期错误。javap 核对过 android-34/36 的 android.jar 均无此方法。）
      */
     private fun displayNameOf(uri: Uri): String {
-        val fromContract = runCatching { DocumentsContract.getDocumentName(uri) }.getOrNull()
-        if (!fromContract.isNullOrEmpty()) return fromContract
         val fromCursor = runCatching {
             contentResolver.query(uri, null, null, null, null)?.use { c ->
                 val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -556,51 +594,73 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
      * 可能只在当前授权周期内有效，直接跨 Activity 交给第三方查看器经常读不到；
      * 缓存文件经 FileProvider 暴露即可可靠读取。
      * 保留原扩展名很关键：WebView 靠扩展名判定 MIME，FileProvider 的 Intent 也要按类型给 mimeType。
+     *
+     * 全程在后台线程执行——文件复制（可能上百 MB）与 Markdown 读文本都是磁盘 I/O，
+     * 放主线程大文件会 ANR；建标签/交查看器/toast 等 UI 操作抛回主线程。
      */
     private fun openLocalFileFromUri(uri: Uri) {
-        val rawName = displayNameOf(uri)
-        // 去掉路径分隔符与控制字符，保留中文名和扩展名
-        val name = rawName.replace(Regex("[\\\\/\\x00-\\x1f]"), "_").ifEmpty { "local-file" }
-        val stamp = System.currentTimeMillis()
-        try {
-            val kind = LocalFileKind.of(name)
-            val subDir = if (kind == LocalFileKind.TAB) "localfile" else "shared"
-            val dir = File(cacheDir, subDir).apply { mkdirs() }
-            val file = File(dir, "$stamp-$name")
+        Thread {
+            try {
+                val rawName = displayNameOf(uri)
+                // 去掉路径分隔符与控制字符，保留中文名和扩展名
+                val name = rawName.replace(Regex("[\\\\/\\x00-\\x1f]"), "_").ifEmpty { "local-file" }
+                val stamp = System.currentTimeMillis()
+                val kind = LocalFileKind.of(name)
+                val subDir = if (kind == LocalFileKind.TAB) "localfile" else "shared"
+                val dir = File(cacheDir, subDir).apply { mkdirs() }
+                val file = File(dir, "$stamp-$name")
 
-            val input = contentResolver.openInputStream(uri) ?: error("无法读取所选文件")
-            input.use { src -> FileOutputStream(file).use { dst -> src.copyTo(dst) } }
+                val input = contentResolver.openInputStream(uri) ?: error("无法读取所选文件")
+                input.use { src -> FileOutputStream(file).use { dst -> src.copyTo(dst) } }
 
-            if (kind == LocalFileKind.TAB) {
-                // Markdown 等内容转换格式：读文本 → 转 HTML → 标签内渲染。
-                // 其余类型仍直接 file:// 交给 WebView 原生渲染。
-                if (MarkdownConverter.isConvertible(name)) {
-                    val source = file.readText(Charsets.UTF_8)
-                    val title = MarkdownConverter.guessTitle(source, name)
-                    val html = MarkdownConverter.toHtml(source, title)
-                    createTab(file.absolutePath, localFile = true, convertedHtml = html)
+                if (kind == LocalFileKind.TAB) {
+                    // Markdown 等内容转换格式：读文本 → 转 HTML → 标签内渲染。
+                    // 其余类型仍直接 file:// 交给 WebView 原生渲染。
+                    if (MarkdownConverter.isConvertible(name)) {
+                        val source = file.readText(Charsets.UTF_8)
+                        val title = MarkdownConverter.guessTitle(source, name)
+                        val html = MarkdownConverter.toHtml(source, title)
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                createTab(file.absolutePath, localFile = true, convertedHtml = html)
+                            }
+                        }
+                    } else {
+                        // createTab 的 normalizeUrl 放行 file: 协议；该标签单独放开 allowFileAccess，
+                        // file:// 指向本应用私有目录，WebView 可读；其它网页标签仍保持 file: 关闭。
+                        val url = Uri.fromFile(file).toString()
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) createTab(url, localFile = true)
+                        }
+                    }
                 } else {
-                    // createTab 的 normalizeUrl 放行 file: 协议；该标签单独放开 allowFileAccess，
-                    // file:// 指向本应用私有目录，WebView 可读；其它网页标签仍保持 file: 关闭。
-                    createTab(Uri.fromFile(file).toString(), localFile = true)
+                    val shareUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(shareUri, LocalFileKind.mimeOf(name))
+                        addCategory(Intent.CATEGORY_DEFAULT)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    val chooser = Intent.createChooser(intent, getString(R.string.file_open_with))
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) startActivity(chooser)
+                    }
                 }
-            } else {
-                val shareUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(shareUri, LocalFileKind.mimeOf(name))
-                    addCategory(Intent.CATEGORY_DEFAULT)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                startActivity(Intent.createChooser(intent, getString(R.string.file_open_with)))
+            } catch (e: Exception) {
+                val msg = getString(R.string.toast_file_open_failed, e.message ?: "未知错误")
+                runOnUiThread { if (!isFinishing && !isDestroyed) toast(msg) }
             }
-        } catch (e: Exception) {
-            toast(getString(R.string.toast_file_open_failed, e.message ?: "未知错误"))
-        }
+        }.start()
     }
 
     // ---------------- 下载面板 ----------------
+    private var downloadsSheet: DownloadsSheet? = null
+
     private fun showDownloadsSheet() {
-        DownloadsSheet(this).show()
+        // 持有唯一实例的引用：① 重复调用时先关掉旧面板（否则多层弹层叠加）；
+        // ② onDestroy 需要凭它 dismiss，停掉面板里 600ms 的自排期轮询——
+        // 轮询闭包持有视图树与本 Activity 的引用，不关就是整个 Activity 泄漏。
+        downloadsSheet?.dismiss()
+        DownloadsSheet(this).also { downloadsSheet = it }.show()
     }
 
     // ---------------- 会话持久化 ----------------
@@ -621,6 +681,9 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     }
 
     override fun onDestroy() {
+        // 停掉下载面板的轮询（自排期闭包持有视图与 Activity 的引用）
+        downloadsSheet?.dismiss()
+        downloadsSheet = null
         // 释放所有 WebView，避免 Activity 销毁后 WebView 仍在后台持有资源
         if (::webContainer.isInitialized) {
             tabs.forEach {
@@ -647,6 +710,14 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
 
     // ---------------- BrowserWebView.Host ----------------
     override fun onOpenLinkNewTab(url: String) {
+        // 桥接来自页面注入脚本：恶意页面可用 MBBridge.openLink 带任意 scheme
+        // （data:/file:/mailto: 等）让应用开新标签。只放行 http(s) 与 about:，
+        // 其余静默忽略（toast 会让页面借应用探测行为）。
+        val scheme = runCatching { Uri.parse(url).scheme?.lowercase() }.getOrNull()
+        if (scheme != "http" && scheme != "https" && scheme != "about") {
+            android.util.Log.w("MainActivity", "页面 openLink 被忽略（scheme=$scheme）：$url")
+            return
+        }
         createTab(url)
     }
 
@@ -661,15 +732,28 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
                 val sa = o.getJSONArray("sources")
                 for (j in 0 until sa.length()) {
                     val s = sa.getJSONObject(j)
-                    sources.add(VideoSource(s.getString("url"), s.optString("kind", "other")))
+                    val u = s.getString("url")
+                    // 只认 http(s)：上报来自页面注入脚本，恶意页面可伪造
+                    // file:/blob:/data: 之类的地址喂进下载管线
+                    val scheme = runCatching { Uri.parse(u).scheme?.lowercase() }.getOrNull()
+                    if (scheme == "http" || scheme == "https") {
+                        sources.add(VideoSource(u, s.optString("kind", "other")))
+                    }
                 }
-                list.add(VideoEntry(sources, o.optString("title", "")))
+                if (sources.isNotEmpty()) list.add(VideoEntry(sources, o.optString("title", "")))
             }
             lastPageVideos = list
+            lastPageVideosWv = webView
         }
+        // 有待消费的「下载视频」请求时立刻消费，不再让用户干等 500ms 兜底延时
+        pendingVideoConsumer?.invoke()
+        pendingVideoConsumer = null
     }
 
     override fun onPageStarted(webView: BrowserWebView, url: String) {
+        // 导航即失效：旧页面的视频列表清掉，避免新页面报告没及时回来时
+        // 「下载视频」点到上一个页面的视频
+        clearPageVideos(webView)
         if (webView === active) {
             urlInput.setText(url)
             progress.visibility = View.VISIBLE
@@ -716,11 +800,29 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     }
 
     override fun onExternalScheme(url: String) {
-        runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }.onFailure {
-            toast("无法打开：$url")
+        val scheme = runCatching { Uri.parse(url).scheme?.lowercase() }.getOrNull()
+        if (scheme == null || scheme == "intent") {
+            // intent:// 是 Chrome 的私有包装格式：原样丢给 ACTION_VIEW 系统解析不了；
+            // 若用 Intent.parseUri 解析后启动，网页就能指定任意导出组件并携带
+            // extras 调起它（组件劫持）——一律拦截。scheme 为 null 是连绝对地址
+            // 都算不上的畸形串，同样拦截（文案按实际原因给）。
+            toast(if (scheme == "intent") "已阻止打开 intent:// 链接" else "已阻止打开该链接")
+            return
         }
+        // 外部协议（tel / mailto / market 等）由别的应用实际接管，静默跳转
+        // 可被网页用来诱导用户拨号或打开付费页面——展示完整 URL，由用户决定。
+        MaterialAlertDialogBuilder(this)
+            .setTitle("用外部应用打开？")
+            .setMessage(url)
+            .setPositiveButton("打开") { _, _ ->
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                }.onFailure {
+                    toast("无法打开：$url")
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     override fun openLinksInNewTab(): Boolean = settings.openLinksInNewTab

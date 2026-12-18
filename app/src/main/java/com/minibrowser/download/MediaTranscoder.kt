@@ -6,6 +6,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 
 /**
@@ -26,6 +27,14 @@ object MediaTranscoder {
     private const val AVC_MIME = "video/avc"
     private const val AAC_BITRATE = 128_000
     private const val TIMEOUT_US = 10_000L
+
+    /**
+     * dequeueOutputBuffer 错误返回值的门槛：ERROR_INVALID_STATE(-4) / ERROR_UNSUPPORTED(-5) /
+     * ERROR_INSUFFICIENT_RESOURCE(-6)。这三个常量 SDK 并未公开，但数值由 MediaCodec
+     * 协议固定；正常的负返回值只有 INFO_TRY_AGAIN_LATER(-1) / INFO_OUTPUT_FORMAT_CHANGED(-2) /
+     * INFO_OUTPUT_BUFFERS_CHANGED(-3)，所以返回值 ≤ -4 必然是终态错误。
+     */
+    private const val DEQUEUE_ERROR = -4
 
     /** 视频重编码目标码率的兜底值（源未声明码率时按分辨率估算）。 */
     private const val MIN_VIDEO_BITRATE = 1_500_000
@@ -201,6 +210,11 @@ object MediaTranscoder {
                         if (isCancelled()) throw DownloadCancelledException()
                         encoder.signalEndOfInputStream()
                     }
+                } else if (decStatus <= DEQUEUE_ERROR) {
+                    // ERROR_INVALID_STATE / ERROR_UNSUPPORTED / ERROR_INSUFFICIENT_RESOURCE（≤ -4）：
+                    // 解码器已入终态错误，再转下去既不会有输出也不会有 EOS——不在此退出，
+                    // 循环的唯一出口就是取消标志，任务会永远挂住。立即失败交由上层处置。
+                    throw IOException("解码器出错（code=$decStatus），放弃本次转码")
                 }
 
                 // 3) 收编码输出
@@ -234,6 +248,10 @@ object MediaTranscoder {
                                 outputDone = true
                             }
                         }
+
+                        encStatus <= DEQUEUE_ERROR ->
+                            // 编码器终态错误：内层循环以 timeout=0 空转，不退出就是纯忙等死循环
+                            throw IOException("编码器出错（code=$encStatus），放弃本次转码")
                     }
                     if (outputDone) break
                 }
@@ -353,6 +371,10 @@ object MediaTranscoder {
                             }
                         }
                         decoder.releaseOutputBuffer(decStatus, false)
+                    } else if (decStatus <= DEQUEUE_ERROR) {
+                        // 解码器终态错误（≤ -4）：不再会有 PCM 输出，编码器也就永远等不到 EOS。
+                        // 不立即失败的话循环唯一出口是取消标志——任务挂死。
+                        throw IOException("解码器出错（code=$decStatus），放弃本次转码")
                     }
                 }
 
@@ -409,6 +431,10 @@ object MediaTranscoder {
                                 outputDone = true
                             }
                         }
+
+                        encStatus <= DEQUEUE_ERROR ->
+                            // 编码器终态错误：内层循环以 timeout=0 空转，不退出就是纯忙等死循环
+                            throw IOException("编码器出错（code=$encStatus），放弃本次转码")
                     }
                     if (outputDone) break
                 }

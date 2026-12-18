@@ -69,21 +69,31 @@ class SettingsActivity : AppCompatActivity() {
         }
         importLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
             val uri = r.data?.data ?: return@registerForActivityResult
-            runCatching {
-                contentResolver.openInputStream(uri)?.bufferedReader()?.use { text ->
-                    val added = bm.importFromNetscape(text.readText())
-                    toast("已导入 $added 项收藏")
-                } ?: toast("导入失败")
-            }.onFailure { toast("导入失败") }
+            // 读文件 + 解析 HTML + 合并树 + 落盘都是 I/O/CPU 活，书签文件可以大到
+            // MB 级——放主线程会明显卡顿。挪到后台；synchronized(bm) 与导出/其它
+            // 读操作串行化，避免并发读写同一棵书签树。
+            Thread {
+                val added = synchronized(bm) {
+                    runCatching {
+                        contentResolver.openInputStream(uri)?.bufferedReader()?.use { text ->
+                            bm.importFromNetscape(text.readText())
+                        } ?: error("无法读取所选文件")
+                    }.getOrNull()
+                }
+                runOnUiThread { toast(if (added != null) "已导入 $added 项收藏" else "导入失败") }
+            }.start()
         }
         exportLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
             val uri = r.data?.data ?: return@registerForActivityResult
-            runCatching {
-                contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { w ->
-                    w.write(bm.exportToNetscape())
-                } ?: toast("导出失败")
-                toast("已导出收藏夹")
-            }.onFailure { toast("导出失败") }
+            Thread {
+                val ok = runCatching {
+                    // 生成放在锁内（与导入互斥），写文件是纯 I/O 不必占着锁
+                    val html = synchronized(bm) { bm.exportToNetscape() }
+                    contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { w -> w.write(html) }
+                        ?: error("无法写入所选文件")
+                }.isSuccess
+                runOnUiThread { toast(if (ok) "已导出收藏夹" else "导出失败") }
+            }.start()
         }
     }
 
@@ -140,10 +150,15 @@ class SettingsActivity : AppCompatActivity() {
         val askSave = findViewById<SwitchCompat>(R.id.setAskSave)
         askSave.isChecked = settings.askWhereToSave
         askSave.setOnCheckedChangeListener { _, c -> settings.askWhereToSave = c }
+        // 如实告知：该开关目前没有任何下载链路消费（下载直接落应用目录/系统下载），
+        // 禁用以免用户以为设置生效了
+        askSave.isEnabled = false
     }
 
     private fun setupDownloadsDir() {
-        dlLabel.text = settings.downloadDir.ifEmpty { "默认（应用下载目录）" }
+        // 如实告知：所选目录只被记录与展示，下载管线目前固定写应用专属下载目录
+        dlLabel.text = settings.downloadDir.ifEmpty { "默认（应用下载目录）" } +
+            "（注：所选目录暂未生效，下载仍写入应用下载目录）"
         findViewById<Button>(R.id.setDlChoose).setOnClickListener {
             dirLauncher.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))
         }

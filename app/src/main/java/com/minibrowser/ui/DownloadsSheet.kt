@@ -60,6 +60,10 @@ class DownloadsSheet(private val activity: androidx.fragment.app.FragmentActivit
     private fun poll(list: RecyclerView, empty: TextView) {
         if (closed) return
         handler.postDelayed({
+            // Activity 已 finishing/destroyed（旋转、被 finish 等）时立即停止轮询：
+            // 续跑不仅让自排期闭包一直持有视图树与 Activity（泄漏），
+            // refresh() 还会去更新已销毁 Activity 的视图
+            if (closed || activity.isFinishing || activity.isDestroyed) return@postDelayed
             adapter?.refresh()
             val has = (adapter?.itemCount ?: 0) > 0
             empty.visibility = if (has) View.GONE else View.VISIBLE
@@ -79,19 +83,37 @@ class DownloadsSheet(private val activity: androidx.fragment.app.FragmentActivit
     class Adapter(private val activity: androidx.fragment.app.FragmentActivity) :
         RecyclerView.Adapter<Adapter.VH>() {
 
+        private val mainHandler = Handler(Looper.getMainLooper())
+
         private var rows = listOf<Row>()
+
+        /** 刷新序号：多轮后台采集乱序返回时，只认最后一轮的数据。 */
+        @Volatile
+        private var refreshSeq = 0
 
         init {
             refresh()
         }
 
         fun refresh() {
-            val files = AppDownloadManager.recentIds().map { Row.File(AppDownloadManager.query(it), it) }
-            val videos = VideoDownloadManager.snapshot().map {
-                Row.Video(it, it.createdAt)
-            }
-            rows = (files + videos).sortedByDescending { it.order }
-            notifyDataSetChanged()
+            // recentIds/query 走系统 DownloadManager（逐条 binder 查询），快照还要排序；
+            // 面板 600ms 轮询一次，全放主线程是慢性卡顿源——数据采集挪到后台线程，
+            // 主线程只做赋值与通知。
+            val seq = ++refreshSeq
+            Thread {
+                val fresh = runCatching {
+                    val files = AppDownloadManager.recentIds().map { Row.File(AppDownloadManager.query(it), it) }
+                    val videos = VideoDownloadManager.snapshot().map {
+                        Row.Video(it, it.createdAt)
+                    }
+                    (files + videos).sortedByDescending { it.order }
+                }.getOrNull()
+                mainHandler.post {
+                    if (seq != refreshSeq) return@post
+                    if (fresh != null) rows = fresh
+                    notifyDataSetChanged()
+                }
+            }.start()
         }
 
         fun filterDone() {
@@ -103,6 +125,12 @@ class DownloadsSheet(private val activity: androidx.fragment.app.FragmentActivit
             rows.filterIsInstance<Row.Video>()
                 .filter { it.task.stage == VideoStage.DONE }
                 .forEach { VideoDownloadManager.forget(it.task.id) }
+            // 先同步裁剪当前列表（立即可见的反馈），再触发后台刷新做全量核对
+            rows = rows.filterNot { row ->
+                (row is Row.File && row.item.status == AppDownloadManager.STATUS_SUCCESSFUL) ||
+                    (row is Row.Video && row.task.stage == VideoStage.DONE)
+            }
+            notifyDataSetChanged()
             refresh()
         }
 
@@ -201,11 +229,20 @@ class DownloadsSheet(private val activity: androidx.fragment.app.FragmentActivit
                 VideoStage.CANCELLED -> Unit
                 // 已经把成品往公共目录搬了，这一步不响应取消/暂停（搬完才算数）
                 VideoStage.PUBLISHING -> Unit
-                else -> {
+                VideoStage.DOWNLOADING -> {
+                    // 暂停只在下载阶段提供：暂停标志仅在下载循环的检查点被消费
+                    // （转封装/转码/发布阶段不看它），其它阶段给暂停按钮就是死按钮
                     addBtn(holder.actions, "暂停") {
                         VideoDownloadManager.pause(task.id)
                         refresh()
                     }
+                    addBtn(holder.actions, "取消") {
+                        VideoDownloadManager.cancel(task.id)
+                        refresh()
+                    }
+                }
+                else -> {
+                    // QUEUED / PLAYLIST / REMUXING / TRANSCODING：没有暂停检查点，只提供取消
                     addBtn(holder.actions, "取消") {
                         VideoDownloadManager.cancel(task.id)
                         refresh()

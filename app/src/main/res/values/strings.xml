@@ -59,7 +59,7 @@
     <string name="setting_restore">启动时恢复上次会话</string>
     <string name="setting_new_tab">链接在新标签页中打开</string>
     <string name="setting_dl_dir">下载目录</string>
-    <string name="setting_ask_save">下载前询问保存位置</string>
+    <string name="setting_ask_save">下载前询问保存位置（暂未支持）</string>
     <string name="setting_clear_history">清除历史</string>
     <string name="setting_clear_bookmarks">清除收藏</string>
     <string name="setting_clear_all">清除全部</string>

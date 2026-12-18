@@ -40,7 +40,9 @@ object LocalFileKind {
         return if (ext.isNotEmpty() && ext in TAB_EXTENSIONS) TAB else SYSTEM
     }
 
-    /** 系统打开时使用的 MIME 类型；未知类型返回 */* 让系统自行判断。 */
+    /** 系统打开时使用的 MIME 类型；未知类型返回通配 MIME，让系统自行判断。
+        （注释里不能出现「星、斜杠」相邻的字面量——那会提前终止 KDoc，
+        后面的文字会被当代码解析，整个文件编译失败。） */
     fun mimeOf(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase()
         return when (ext) {
