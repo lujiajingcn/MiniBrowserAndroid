@@ -7,16 +7,28 @@ import android.content.SharedPreferences
 import android.database.Cursor
 import android.net.Uri
 import android.os.Environment
+import android.webkit.CookieManager
 import android.webkit.URLUtil
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 下载管理（对应 Electron 版 downloads.js / save-page.js 的下载部分）。
- * 使用系统 DownloadManager 落盘（自动处理 cookie / 重定向 / 断点），
- * 并通过轮询 Query 把进度回显到应用内「下载」面板（对应 Electron 的 added/updated/done 事件）。
+ *
+ * 两条落盘链路：
+ *  1) 默认：系统 DownloadManager（自动处理 cookie / 重定向 / 断点），
+ *     通过轮询 Query 把进度回显到应用内「下载」面板；
+ *  2) 指定目录 / 下载前询问：应用自己下载到 SAF 返回的 Uri（[enqueueToUri]）。
+ *     DownloadManager 不支持任意 SAF 目录，所以这条链路由 `HttpURLConnection` 自己拉取，
+ *     同样带 Cookie/UA，并复用面板的进度回显。
  *
  * 注意：**只负责普通文件下载**。视频（HLS / 直链）统一交给
  * `com.minibrowser.download.VideoDownloadManager`，由它保证产物恒为 .mp4
@@ -39,6 +51,20 @@ object AppDownloadManager {
 
     /** id -> 展示名。DownloadManager 在查询返回前就要知道文件名，故本地留存一份。 */
     private val names = ConcurrentHashMap<Long, String>()
+
+    // ---------------- 自研下载（SAF 指定 Uri） ----------------
+    private class CustomTask(
+        val id: Long,
+        val filename: String,
+        @Volatile var item: Item,
+        val cancel: AtomicBoolean = AtomicBoolean(false)
+    )
+
+    private val customTasks = ConcurrentHashMap<Long, CustomTask>()
+    private val customSeq = AtomicLong(-1L)
+    private val customLock = Any()
+
+    private class CancelledException : IOException("已取消")
 
     fun init(context: Context) {
         val app = context.applicationContext
@@ -65,8 +91,12 @@ object AppDownloadManager {
         p.edit().putString(KEY_NAMES, obj.toString()).apply()
     }
 
+    /** 安全化文件名（去掉文件系统不允许的字符）。 */
+    fun safeName(name: String): String =
+        name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifEmpty { "download" }
+
     /**
-     * 由 WebView 的 DownloadListener 触发（普通文件下载）。
+     * 由 WebView 的 DownloadListener 触发（默认落盘：系统 DownloadManager）。
      * @param contentDisposition / mimeType 用于推断文件名，与浏览器一致。
      */
     fun enqueue(
@@ -91,16 +121,145 @@ object AppDownloadManager {
     }
 
     /**
+     * 下载到指定 Uri（SAF 创建的文档 Uri，或 file:// Uri）：
+     * 用于「下载前询问保存位置」与「设置里指定下载目录」两条链路。
+     * 进度与完成状态通过 [query]/[recentIds] 回显到下载面板，与系统下载条目统一展示。
+     */
+    fun enqueueToUri(
+        context: Context,
+        url: String,
+        userAgent: String,
+        mimeType: String,
+        filename: String,
+        destUri: Uri
+    ): Long {
+        val app = context.applicationContext
+        val name = safeName(filename)
+        val id = synchronized(customLock) { customSeq.getAndDecrement() }
+        val task = CustomTask(
+            id = id,
+            filename = name,
+            item = Item(id, name, STATUS_PENDING, 0, 0, 0, null, 0)
+        )
+        customTasks[id] = task
+        // CookieManager 须在主线程取（调用方是 UI 线程）；后台线程拿 Cookie 可能触发 WebView 线程校验
+        val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        Thread {
+            runCustomDownload(app, task, url, userAgent, cookie, destUri)
+        }.start()
+        return id
+    }
+
+    private fun updateCustom(task: CustomTask, transform: (Item) -> Item) {
+        synchronized(task) {
+            if (customTasks[task.id] !== task) return
+            task.item = transform(task.item)
+        }
+    }
+
+    private fun deleteDestination(context: Context, uri: Uri) {
+        runCatching {
+            if (uri.scheme == "file") {
+                uri.path?.let { File(it).delete() }
+            } else {
+                context.contentResolver.delete(uri, null, null)
+            }
+        }
+    }
+
+    private fun runCustomDownload(
+        context: Context,
+        task: CustomTask,
+        url: String,
+        userAgent: String,
+        cookie: String?,
+        destUri: Uri
+    ) {
+        if (task.cancel.get()) {
+            customTasks.remove(task.id, task)
+            return
+        }
+        updateCustom(task) { it.copy(status = STATUS_RUNNING) }
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                useCaches = false
+                setRequestProperty("User-Agent", userAgent.ifEmpty { DEFAULT_UA })
+                setRequestProperty("Accept-Encoding", "identity")
+                cookie?.takeIf { it.isNotEmpty() }?.let { setRequestProperty("Cookie", it) }
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code")
+            val total = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+            val input = conn.inputStream ?: throw IOException("响应为空")
+            val output = if (destUri.scheme == "file") {
+                val path = destUri.path ?: throw IOException("无效的保存路径")
+                File(path).parentFile?.mkdirs()
+                FileOutputStream(File(path), false)
+            } else {
+                context.contentResolver.openOutputStream(destUri, "w") ?: throw IOException("无法写入所选位置")
+            }
+            var written = 0L
+            var lastReport = 0L
+            input.use { ins ->
+                output.use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        if (task.cancel.get()) throw CancelledException()
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        written += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 200L || (total > 0 && written >= total)) {
+                            lastReport = now
+                            val pct = if (total > 0) ((written * 100) / total).toInt().coerceIn(0, 100) else 0
+                            updateCustom(task) {
+                                it.copy(status = STATUS_RUNNING, progress = pct, bytes = written, total = total)
+                            }
+                        }
+                    }
+                    out.flush()
+                }
+            }
+            if (task.cancel.get()) throw CancelledException()
+            updateCustom(task) {
+                it.copy(
+                    status = STATUS_SUCCESSFUL,
+                    progress = 100,
+                    bytes = written,
+                    total = if (total > 0) total else written,
+                    localUri = destUri.toString()
+                )
+            }
+        } catch (_: CancelledException) {
+            deleteDestination(context, destUri)
+            customTasks.remove(task.id, task)
+        } catch (e: Exception) {
+            deleteDestination(context, destUri)
+            updateCustom(task) {
+                it.copy(status = STATUS_FAILED, reason = e.message?.hashCode() ?: 0, progress = it.progress)
+            }
+            // 失败条目保留在面板里，用户可点「打开文件夹」或重新下载
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    /**
      * 设置落盘位置。
      * 注意：setDestinationInExternalFilesDir 的 subPath **不能为 null**（系统实现会直接抛 NPE），
      * 且外部存储未挂载时 getExternalFilesDir 返回 null 会抛 IllegalStateException；
      * 这里统一兜底，失败则退回系统公共 Download 目录，再失败就用 DownloadManager 默认位置。
      */
     private fun AndroidDm.Request.applyDestination(context: Context, name: String) {
-        val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifEmpty { "download" }
-        runCatching { setDestinationInExternalFilesDir(context, null, safeName) }
+        val safe = safeName(name)
+        runCatching { setDestinationInExternalFilesDir(context, null, safe) }
             .onFailure {
-                runCatching { setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName) }
+                runCatching { setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safe) }
             }
     }
 
@@ -114,6 +273,11 @@ object AppDownloadManager {
      * 用于面板上的「取消」。
      */
     fun remove(id: Long) {
+        if (id < 0L) {
+            customTasks[id]?.cancel?.set(true)
+            customTasks.remove(id)
+            return
+        }
         runCatching { dm.remove(id) }
         names.remove(id)
         persistNames()
@@ -124,6 +288,10 @@ object AppDownloadManager {
      * 注意不能复用 [remove]——系统 DownloadManager.remove 会连带删除已完成的落盘文件。
      */
     fun forget(id: Long) {
+        if (id < 0L) {
+            customTasks.remove(id)
+            return
+        }
         names.remove(id)
         persistNames()
     }
@@ -140,6 +308,11 @@ object AppDownloadManager {
     )
 
     fun query(id: Long): Item {
+        if (id < 0L) {
+            val task = customTasks[id]
+            return task?.let { synchronized(it) { it.item } }
+                ?: Item(id, "?", AndroidDm.STATUS_FAILED, 0, 0, 0, null, 0)
+        }
         val q = AndroidDm.Query().setFilterById(id)
         runCatching {
             dm.query(q).use { c ->
@@ -149,7 +322,7 @@ object AppDownloadManager {
         return Item(id, names[id] ?: "?", AndroidDm.STATUS_PENDING, 0, 0, 0, null, 0)
     }
 
-    fun recentIds(): List<Long> = names.keys().toList()
+    fun recentIds(): List<Long> = names.keys.toList() + customTasks.keys.toList()
 
     private fun cursorToItem(id: Long, c: Cursor): Item {
         val colStatus = c.getColumnIndex(AndroidDm.COLUMN_STATUS)
@@ -232,4 +405,7 @@ object AppDownloadManager {
         name.endsWith(".html", ignoreCase = true) || name.endsWith(".htm", ignoreCase = true) -> "text/html"
         else -> "*/*"
     }
+
+    private const val DEFAULT_UA =
+        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 }

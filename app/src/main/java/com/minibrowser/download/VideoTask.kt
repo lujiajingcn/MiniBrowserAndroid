@@ -56,7 +56,9 @@ data class VideoRequest(
     val kind: SourceKind,
     val title: String,
     val referer: String?,
-    val userAgent: String?
+    val userAgent: String?,
+    /** HLS 主播放列表里用户选中的变体地址；null 表示自动（最高码率）。 */
+    val variantUri: String? = null
 )
 
 /** 管线阶段（对应桌面端从 ffmpeg 启动到 close 的各个可观察状态）。 */

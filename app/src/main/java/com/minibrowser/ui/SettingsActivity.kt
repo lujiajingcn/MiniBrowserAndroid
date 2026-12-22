@@ -3,6 +3,10 @@ package com.minibrowser.ui
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
+import android.webkit.CookieManager
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewDatabase
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -15,9 +19,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.appcompat.widget.SwitchCompat
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.minibrowser.R
 import com.minibrowser.manager.BookmarkManager
 import com.minibrowser.manager.HistoryManager
+import com.minibrowser.manager.ReadingProgressManager
 import com.minibrowser.manager.SettingsManager
 
 /**
@@ -65,7 +71,7 @@ class SettingsActivity : AppCompatActivity() {
                 )
             }
             settings.downloadDir = uri.toString()
-            dlLabel.text = uri.lastPathSegment ?: uri.toString()
+            dlLabel.text = displayDownloadDir(uri.toString())
         }
         importLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
             val uri = r.data?.data ?: return@registerForActivityResult
@@ -150,25 +156,56 @@ class SettingsActivity : AppCompatActivity() {
         val askSave = findViewById<SwitchCompat>(R.id.setAskSave)
         askSave.isChecked = settings.askWhereToSave
         askSave.setOnCheckedChangeListener { _, c -> settings.askWhereToSave = c }
-        // 如实告知：该开关目前没有任何下载链路消费（下载直接落应用目录/系统下载），
-        // 禁用以免用户以为设置生效了
-        askSave.isEnabled = false
+        askSave.isEnabled = true
     }
 
     private fun setupDownloadsDir() {
-        // 如实告知：所选目录只被记录与展示，下载管线目前固定写应用专属下载目录
-        dlLabel.text = settings.downloadDir.ifEmpty { "默认（应用下载目录）" } +
-            "（注：所选目录暂未生效，下载仍写入应用下载目录）"
+        dlLabel.text = displayDownloadDir(settings.downloadDir)
         findViewById<Button>(R.id.setDlChoose).setOnClickListener {
             dirLauncher.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))
         }
+    }
+
+    private fun displayDownloadDir(raw: String): String {
+        if (raw.isEmpty()) return "默认（应用下载目录）"
+        val uri = android.net.Uri.parse(raw)
+        val id = runCatching { android.provider.DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+        val last = id?.substringAfterLast(':')?.ifEmpty { id } ?: uri.lastPathSegment ?: raw
+        return last
+    }
+
+    private fun clearSiteData() {
+        runCatching { CookieManager.getInstance().removeAllCookies(null) }
+        runCatching { CookieManager.getInstance().flush() }
+        runCatching { WebStorage.getInstance().deleteAllData() }
+        runCatching {
+            WebViewDatabase.getInstance(this).clearHttpAuthUsernamePassword()
+            WebViewDatabase.getInstance(this).clearFormData()
+        }
+        // 清掉 WebView HTTP 缓存（创建临时 WebView 执行；用完立即 destroy）
+        runCatching {
+            WebView(this).apply {
+                clearCache(true)
+                destroy()
+            }
+        }
+        toast("站点数据已清除")
     }
 
     private fun setupDataActions() {
         findViewById<Button>(R.id.setClearHistory).setOnClickListener { history.clear(); toast("历史已清除") }
         findViewById<Button>(R.id.setClearBookmarks).setOnClickListener { bm.clearBookmarks(); toast("收藏已清除") }
         findViewById<Button>(R.id.setClearAll).setOnClickListener {
-            history.clear(); bm.clearBookmarks(); settings.clearTabs(); toast("已清除全部")
+            history.clear(); bm.clearBookmarks(); settings.clearTabs()
+            ReadingProgressManager.getInstance(this).clear()
+            toast("已清除全部")
+        }
+        findViewById<Button>(R.id.setClearSiteData).setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setMessage("清除所有站点的 Cookie、本地存储、表单与缓存？")
+                .setPositiveButton(android.R.string.ok) { _, _ -> clearSiteData() }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
         }
 
         findViewById<Button>(R.id.setImport).setOnClickListener {

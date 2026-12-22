@@ -39,6 +39,8 @@ object VideoDetector {
   }
   document.addEventListener('click', function(e){
     if(e.button!==0) return;
+    // 橡皮擦激活时让路：否则点链接会先开新标签，之后橡皮擦才删除元素
+    try{ if(document.documentElement && document.documentElement.getAttribute('data-mb-eraser')==='1') return; }catch(_){}
     var a=findAnchor(e.composedPath?e.composedPath():[e.target]);
     if(!a) return;
     var href=a.href;

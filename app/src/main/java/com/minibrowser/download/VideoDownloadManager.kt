@@ -147,6 +147,21 @@ object VideoDownloadManager {
     fun snapshot(): List<VideoTask> = tasks.values.sortedByDescending { it.createdAt }
 
     /**
+     * 探测 HLS 主播放列表的清晰度变体（用于下载前让用户选清晰度）。
+     * 非 master 播放列表 / 请求失败时返回空列表，调用方按「自动」处理。
+     * 阻塞网络调用，必须在后台线程执行。
+     */
+    fun probeHlsVariants(request: VideoRequest): List<M3u8Variant> {
+        return runCatching {
+            // 只探一次（不重试）：失败就直接走「自动」下载，不让用户长时间干等
+            val text = HttpFetcher.getText(request.url, request, attempts = 1)
+            if (!M3u8Parser.isMasterPlaylist(text)) return emptyList()
+            M3u8Parser.parseVariants(text, request.url)
+                .sortedByDescending { it.bandwidth }
+        }.getOrElse { emptyList() }
+    }
+
+    /**
      * 取消任务。进行中的任务置取消标志，由管线在下一个检查点自行中止；
      * [VideoStage.PAUSED] 的任务协程已经退出、没人在轮询标志，必须就地清理。
      * 已完成/失败/已取消的任务取消无效。
@@ -558,17 +573,20 @@ object VideoDownloadManager {
         val videoPlaylistUri: String
         if (M3u8Parser.isMasterPlaylist(text)) {
             val variants = M3u8Parser.parseVariants(text, request.url)
-            val best = M3u8Parser.pickBestVariant(variants)
+            // 用户在主界面选了清晰度时优先用该变体；找不到（列表变化/刷新失败）回退最高码率
+            val chosen = request.variantUri
+                ?.let { uri -> variants.firstOrNull { it.uri == uri } }
+                ?: M3u8Parser.pickBestVariant(variants)
                 ?: throw IOException("播放列表没有可用码率")
-            if (!best.audioGroupId.isNullOrEmpty()) {
+            if (!chosen.audioGroupId.isNullOrEmpty()) {
                 audioUri = M3u8Parser.pickAudioRendition(
-                    M3u8Parser.parseRenditions(text, request.url), best.audioGroupId
+                    M3u8Parser.parseRenditions(text, request.url), chosen.audioGroupId
                 )?.uri
                 if (audioUri == null) {
                     Log.w(TAG, "variant 声明了 AUDIO 组但找不到带 URI 的音轨 playlist")
                 }
             }
-            videoPlaylistUri = best.uri
+            videoPlaylistUri = chosen.uri
         } else {
             videoPlaylistUri = request.url
         }

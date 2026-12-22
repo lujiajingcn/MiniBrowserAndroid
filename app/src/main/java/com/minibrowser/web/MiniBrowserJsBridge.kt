@@ -15,7 +15,10 @@ import android.webkit.JavascriptInterface
  */
 class MiniBrowserJsBridge(
     private val onOpenLink: (String) -> Unit,
-    private val onVideos: (String) -> Unit
+    private val onVideos: (String) -> Unit,
+    private val onSelection: (String) -> Unit = {},
+    private val onScroll: (Float, Float, Float) -> Unit = { _, _, _ -> },
+    private val onLookupWord: (String) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -38,5 +41,23 @@ class MiniBrowserJsBridge(
     @JavascriptInterface
     fun reportVideos(json: String) {
         runOnUi { onVideos(json) }
+    }
+
+    /** 页面选区变化上报（划词浮动条 / 查词 / 文字收藏）。 */
+    @JavascriptInterface
+    fun reportSelection(text: String) {
+        runOnUi { onSelection(text) }
+    }
+
+    /** 页面滚动位置上报（阅读进度）。 */
+    @JavascriptInterface
+    fun reportScroll(y: Float, scrollHeight: Float, viewportHeight: Float) {
+        runOnUi { onScroll(y, scrollHeight, viewportHeight) }
+    }
+
+    /** 点读取词上报。 */
+    @JavascriptInterface
+    fun lookupWord(word: String) {
+        runOnUi { onLookupWord(word) }
     }
 }
