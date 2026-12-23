@@ -56,6 +56,11 @@ class SettingsManager private constructor(context: Context) {
         get() = prefs.getBoolean(KEY_POINT_READ, false)
         set(value) = prefs.edit().putBoolean(KEY_POINT_READ, value).apply()
 
+    /** HTTP 代理（host:port，空 = 直连）。 */
+    var proxy: String
+        get() = prefs.getString(KEY_PROXY, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_PROXY, value.trim()).apply()
+
     /** 站点域名 -> 文本缩放百分比（按站点记忆缩放，对应 Electron 的 zoomLevels）。 */
     private var zoomLevels: MutableMap<String, Int> = run {
         val raw = prefs.getString(KEY_ZOOM, null)
@@ -124,6 +129,7 @@ class SettingsManager private constructor(context: Context) {
         private const val KEY_DEBOLD = "debold"
         private const val KEY_GRAYSCALE = "grayscale"
         private const val KEY_POINT_READ = "pointRead"
+        private const val KEY_PROXY = "proxy"
         private const val KEY_BOOKMARKS = "mb_bookmarks"
         private const val KEY_TABS = "mb_tabs"
 

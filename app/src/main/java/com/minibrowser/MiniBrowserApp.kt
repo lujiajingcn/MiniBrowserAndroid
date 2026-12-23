@@ -15,6 +15,7 @@ class MiniBrowserApp : Application() {
     override fun onCreate() {
         super.onCreate()
         applyTheme()
+        runCatching { com.minibrowser.manager.ProxyConfig.refresh(this) }
         // 远程调试：debuggable 包开启 WebView 远程调试（chrome://inspect 可看页面 DOM/网络/控制台），
         // 对应桌面版的开发者工具。release 包保持关闭，避免暴露页面内容。
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {

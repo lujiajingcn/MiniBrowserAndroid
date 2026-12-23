@@ -16,6 +16,16 @@ Kotlin + WebView 实现，把桌面版的浏览器内核与下载能力搬到手
 - **视频下载**：HLS（`.m3u8`）与直链 mp4/webm，产物**统一为 MP4**，发布到公共 `Movies/MiniBrowser`（相册可见）；HLS 主播放列表支持选择清晰度
 - **暂停 / 恢复 / 重试**：下载中可暂停，已下载内容保留；失败可从断点重试，不必从头再来
 - **远程调试**：debuggable 包启用 WebView 远程调试（`chrome://inspect`）
+- **应用内 PDF 阅读器**：内置 pdf.js，支持翻页 / 缩放 / 适应宽度 / 文档查找 / 原生目录、
+  阅读进度恢复、**标注**（高亮 / 下划线 / 批注 / 书签）持久化与标注列表
+- **常见文档转换**：EPUB / DOCX / XLSX / PPTX / RTF / CSV / MOBI(AZW) 转换为 HTML 在标签内渲染
+- **整书索引**：PDF 打开后后台按页提取文本并落盘索引，供智能体 `search_book` /
+  `read_book_pages` / `book_outline` 工具检索
+- **AI 智能体**：OpenAI 兼容接口流式对话（API Key 经 Android Keystore 加密），工具循环支持
+  页面读取 / 标签管理 / DOM 快照 / 截图 / 联网搜索 / 工作区文件读写 / 文字收藏 / 整书检索 /
+  技能包（`list_skills` / `load_skill`）；支持执行产物面板与技能查看
+- **视频下载增强**：DASH（`.mpd` 分轨下载并合并为 MP4）、Vimeo config 解析、页面请求媒体嗅探、
+  代理设置（WebView + 应用内网络统一走 HTTP 代理）
 
 ## 技术栈
 

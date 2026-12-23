@@ -21,7 +21,8 @@ class ReadingProgressManager private constructor(context: Context) {
         val ratio: Float,
         val scrollY: Int,
         val readSeconds: Long,
-        val updatedAt: Long
+        val updatedAt: Long,
+        val page: Int = 0
     )
 
     private val records: MutableMap<String, Progress> = load()
@@ -39,7 +40,8 @@ class ReadingProgressManager private constructor(context: Context) {
                     ratio = o.optDouble("ratio", 0.0).toFloat(),
                     scrollY = o.optInt("scrollY", 0),
                     readSeconds = o.optLong("readSeconds", 0L),
-                    updatedAt = o.optLong("updatedAt", 0L)
+                    updatedAt = o.optLong("updatedAt", 0L),
+                    page = o.optInt("page", 0)
                 )
             }
         } catch (_: Exception) {
@@ -57,6 +59,7 @@ class ReadingProgressManager private constructor(context: Context) {
                 put("scrollY", p.scrollY)
                 put("readSeconds", p.readSeconds)
                 put("updatedAt", p.updatedAt)
+                put("page", p.page)
             })
         }
         prefs.edit().putString(KEY_ALL, obj.toString()).apply()
@@ -70,7 +73,7 @@ class ReadingProgressManager private constructor(context: Context) {
 
     /** 更新滚动位置（ratio 由页面 scrollY / (scrollHeight - viewportHeight) 换算）。 */
     @Synchronized
-    fun updatePosition(url: String, title: String, ratio: Float) {
+    fun updatePosition(url: String, title: String, ratio: Float, page: Int = 0) {
         if (!isRecordable(url)) return
         val old = records[url]
         val r = ratio.coerceIn(0f, 1f)
@@ -80,7 +83,8 @@ class ReadingProgressManager private constructor(context: Context) {
             ratio = r,
             scrollY = 0,
             readSeconds = old?.readSeconds ?: 0L,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            page = if (page > 0) page else (old?.page ?: 0)
         )
         persist()
     }
@@ -96,7 +100,8 @@ class ReadingProgressManager private constructor(context: Context) {
             ratio = old?.ratio ?: 0f,
             scrollY = old?.scrollY ?: 0,
             readSeconds = (old?.readSeconds ?: 0L) + seconds,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            page = old?.page ?: 0
         )
         persist()
     }
@@ -112,7 +117,8 @@ class ReadingProgressManager private constructor(context: Context) {
     }
 
     private fun isRecordable(url: String): Boolean =
-        url.startsWith("http://", true) || url.startsWith("https://", true)
+        url.startsWith("http://", true) || url.startsWith("https://", true) ||
+            url.startsWith("file://", true) || url.startsWith("content://", true)
 
     companion object {
         private const val KEY_ALL = "progress"

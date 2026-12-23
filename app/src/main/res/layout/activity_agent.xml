@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:padding="4dp"
+        android:background="?attr/colorSurfaceVariant">
+
+        <Button android:id="@+id/agentBack" style="@style/ToolbarButton" android:text="←" />
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/title_agent"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:paddingStart="4dp" />
+        <Button android:id="@+id/agentNew" style="@style/ToolbarButton" android:text="新对话" android:textSize="12sp" />
+        <Button android:id="@+id/agentArtifacts" style="@style/ToolbarButton" android:text="产物" android:textSize="12sp" />
+        <Button android:id="@+id/agentSkills" style="@style/ToolbarButton" android:text="技能" android:textSize="12sp" />
+        <Button android:id="@+id/agentSettings" style="@style/ToolbarButton" android:text="设置" android:textSize="12sp" />
+    </LinearLayout>
+
+    <ScrollView
+        android:id="@+id/agentScroll"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:padding="10dp">
+        <LinearLayout
+            android:id="@+id/agentMessages"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+    </ScrollView>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:padding="6dp"
+        android:background="?attr/colorSurfaceVariant">
+
+        <EditText
+            android:id="@+id/agentInput"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="@string/hint_agent_input"
+            android:inputType="textMultiLine"
+            android:maxLines="4"
+            android:textSize="14sp"
+            android:background="@android:color/transparent"
+            android:padding="8dp" />
+
+        <Button android:id="@+id/agentSend" style="@style/ToolbarButton" android:text="发送" android:textSize="14sp" />
+    </LinearLayout>
+</LinearLayout>

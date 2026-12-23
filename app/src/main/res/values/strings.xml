@@ -6,6 +6,11 @@
     <string name="title_settings">设置</string>
     <string name="title_text_clips">文字收藏</string>
     <string name="title_saved_pages">已保存页面</string>
+    <string name="title_pdf">PDF 阅读</string>
+    <string name="title_agent">智能体</string>
+    <string name="title_agent_settings">智能体设置</string>
+    <string name="menu_agent">智能体</string>
+    <string name="hint_agent_input">输入问题，可让智能体读取当前页面、搜索或操作文件</string>
 
     <string name="hint_url">输入网址，例如 example.com</string>
     <string name="btn_back">后退</string>
@@ -80,6 +85,7 @@
     <string name="setting_clear_bookmarks">清除收藏</string>
     <string name="setting_clear_all">清除全部</string>
     <string name="setting_clear_site_data">清除站点数据</string>
+    <string name="setting_proxy">HTTP 代理</string>
     <string name="setting_import">导入收藏夹…</string>
     <string name="setting_export">导出收藏夹…</string>
     <string name="setting_about">关于</string>

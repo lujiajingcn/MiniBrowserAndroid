@@ -26,6 +26,9 @@ enum class SourceKind {
     /** HLS 流（.m3u8）。桌面端交给 ffmpeg 转封装，端上用自研管线下载分段后转封装。 */
     HLS,
 
+    /** DASH 流（.mpd）：下载视频/音频 Representation 分段后合并转封装为 MP4。 */
+    DASH,
+
     /** 直链 MP4 / M4V。 */
     MP4,
 
@@ -36,6 +39,7 @@ enum class SourceKind {
         fun classify(url: String?): SourceKind {
             if (url.isNullOrEmpty()) return OTHER
             if (url.contains("m3u8", ignoreCase = true)) return HLS
+            if (url.contains("mpd", ignoreCase = true) && Regex("\\.mpd(\\?|#|\$)", RegexOption.IGNORE_CASE).containsMatchIn(url)) return DASH
             if (Regex("\\.(mp4|m4v)(\\?|#|\$)", RegexOption.IGNORE_CASE).containsMatchIn(url)) return MP4
             return OTHER
         }
@@ -58,7 +62,9 @@ data class VideoRequest(
     val referer: String?,
     val userAgent: String?,
     /** HLS 主播放列表里用户选中的变体地址；null 表示自动（最高码率）。 */
-    val variantUri: String? = null
+    val variantUri: String? = null,
+    /** DASH 用户选中的视频 Representation ID；null 表示自动（最高码率）。 */
+    val dashVideoId: String? = null
 )
 
 /** 管线阶段（对应桌面端从 ffmpeg 启动到 close 的各个可观察状态）。 */

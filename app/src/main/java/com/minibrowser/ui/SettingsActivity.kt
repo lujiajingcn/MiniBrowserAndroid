@@ -51,6 +51,14 @@ class SettingsActivity : AppCompatActivity() {
 
         homeEdit = findViewById(R.id.setHome)
         dlLabel = findViewById(R.id.setDlLabel)
+        val proxyEdit = findViewById<EditText>(R.id.setProxy)
+        proxyEdit.setText(settings.proxy)
+        proxyEdit.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) {
+                settings.proxy = proxyEdit.text.toString()
+                com.minibrowser.manager.ProxyConfig.refresh(this)
+            }
+        }
 
         registerLaunchers()
         setupThemeSpinner()
@@ -230,6 +238,9 @@ class SettingsActivity : AppCompatActivity() {
     override fun onPause() {
         // 用户可能在有焦点的情况下直接返回，这里补一次保存
         settings.homeUrl = homeEdit.text.toString()
+        val proxyEdit = findViewById<EditText>(R.id.setProxy)
+        settings.proxy = proxyEdit.text.toString()
+        com.minibrowser.manager.ProxyConfig.refresh(this)
         super.onPause()
     }
 

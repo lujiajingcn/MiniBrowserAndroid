@@ -161,6 +161,16 @@ object VideoDownloadManager {
         }.getOrElse { emptyList() }
     }
 
+    /** 探测 DASH MPD 的视频 Representation（清晰度选择用）；失败返回空列表。阻塞调用。 */
+    fun probeDashVariants(request: VideoRequest): List<DashRep> {
+        return runCatching {
+            val text = HttpFetcher.getText(request.url, request, attempts = 1)
+            DashParser.parse(text, request.url).reps
+                .filter { it.contentType == "video" || it.mimeType.startsWith("video/") }
+                .sortedByDescending { it.bandwidth }
+        }.getOrElse { emptyList() }
+    }
+
     /**
      * 取消任务。进行中的任务置取消标志，由管线在下一个检查点自行中止；
      * [VideoStage.PAUSED] 的任务协程已经退出、没人在轮询标志，必须就地清理。
@@ -377,6 +387,11 @@ object VideoDownloadManager {
                 SourceKind.HLS -> {
                     // HLS 可能返回两路：视频 playlist + 独立音轨 playlist（EXT-X-MEDIA）
                     val downloads = downloadHls(request, workDir, id, isCancelled, isPaused, resumeAt)
+                    audioTemp = downloads.audio
+                    downloads.video
+                }
+                SourceKind.DASH -> {
+                    val downloads = downloadDash(request, workDir, id, isCancelled, isPaused)
                     audioTemp = downloads.audio
                     downloads.video
                 }
@@ -610,6 +625,106 @@ object VideoDownloadManager {
         }
         update(id) { it.copy(progress = 78) }
         return HlsDownloads(video, audio)
+    }
+
+    /**
+     * DASH：解析 MPD → 选视频 Representation（用户指定或最高码率）+ 最佳音轨 →
+     * 分别下载 init + 分段并拼接成两个 fMP4/媒体文件，后续交给现有探测/转封装/重编码流程。
+     */
+    private fun downloadDash(
+        request: VideoRequest,
+        workDir: File,
+        id: String,
+        isCancelled: () -> Boolean,
+        isPaused: () -> Boolean
+    ): HlsDownloads {
+        update(id) { it.copy(stage = VideoStage.PLAYLIST, progress = 2, message = "解析 DASH") }
+        val text = HttpFetcher.getText(request.url, request)
+        val manifest = DashParser.parse(text, request.url)
+        val videoReps = manifest.reps.filter { it.contentType == "video" || it.mimeType.startsWith("video/") }
+        val audioReps = manifest.reps.filter { it.contentType == "audio" || it.mimeType.startsWith("audio/") }
+        val videoRep = request.dashVideoId?.let { vid -> videoReps.firstOrNull { it.id == vid } }
+            ?: videoReps.maxByOrNull { it.bandwidth }
+            ?: throw IOException("DASH 清单里没有可用视频流")
+        val audioRep = audioReps.maxByOrNull { it.bandwidth }
+        val videoTo = if (audioRep != null) 48.0 else 78.0
+        val video = downloadDashTrack(
+            videoRep, request, workDir, id, isCancelled, isPaused, 4.0, videoTo, "dash-v"
+        )
+        var audio: File? = null
+        if (audioRep != null) {
+            update(id) { it.copy(stage = VideoStage.DOWNLOADING, message = "下载 DASH 音轨") }
+            audio = downloadDashTrack(
+                audioRep, request, workDir, id, isCancelled, isPaused, 48.0, 78.0, "dash-a"
+            )
+            update(id) { it.copy(message = "") }
+        }
+        update(id) { it.copy(progress = 80) }
+        return HlsDownloads(video, audio)
+    }
+
+    private fun downloadDashTrack(
+        rep: DashRep,
+        request: VideoRequest,
+        workDir: File,
+        id: String,
+        isCancelled: () -> Boolean,
+        isPaused: () -> Boolean,
+        fractionFrom: Double,
+        fractionTo: Double,
+        namePrefix: String
+    ): File {
+        val temp = File(workDir, "$namePrefix-$id.bin")
+        runCatching { temp.delete() }
+        val part = File(workDir, "$namePrefix-segment.part")
+        val all = listOfNotNull(rep.initUrl) + rep.segmentUrls
+        val total = all.size.coerceAtLeast(1)
+        val span = fractionTo - fractionFrom
+        try {
+            all.forEachIndexed { index, url ->
+                if (isCancelled()) throw DownloadCancelledException()
+                if (isPaused()) throw DownloadPausedException()
+                var lastError: Exception? = null
+                var ok = false
+                for (attempt in 1..SEGMENT_ATTEMPTS) {
+                    if (isCancelled()) throw DownloadCancelledException()
+                    try {
+                        HttpFetcher.downloadTo(
+                            url, part, request,
+                            onProgress = { read, segTotal ->
+                                val within = if (segTotal > 0) (read.toDouble() / segTotal).coerceIn(0.0, 1.0) else 0.0
+                                val pct = fractionFrom + ((index + within) / total) * span
+                                update(id) { it.copy(stage = VideoStage.DOWNLOADING, progress = pct.toInt()) }
+                            },
+                            isCancelled = isCancelled,
+                            isPaused = isPaused
+                        )
+                        // 分段结构校验：MP4/fMP4 片段必须 box 链完整，拦住「传输丢字节」
+                        if (Mp4Remuxer.looksLikeMp4(part) && !verifyIsoBoxes(part)) {
+                            throw IOException("DASH 分段结构校验失败（疑似传输丢字节）")
+                        }
+                        appendFile(part, temp)
+                        ok = true
+                        break
+                    } catch (e: DownloadCancelledException) {
+                        throw e
+                    } catch (e: DownloadPausedException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e
+                        Log.w(TAG, "DASH 分段 $index 第 $attempt/$SEGMENT_ATTEMPTS 次失败：${e.message}")
+                        if (attempt < SEGMENT_ATTEMPTS) {
+                            HttpFetcher.sleepBackoff(attempt, baseMs = 600L, capMs = 4_000L)
+                        }
+                    }
+                }
+                if (!ok) throw IOException("DASH 分段 $index 下载失败：${lastError?.message ?: "未知错误"}", lastError)
+            }
+        } finally {
+            runCatching { part.delete() }
+        }
+        if (!temp.exists() || temp.length() <= 0L) throw IOException("DASH 轨道下载为空")
+        return temp
     }
 
     /**

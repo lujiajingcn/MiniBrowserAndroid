@@ -9,4 +9,7 @@
     <external-path name="external_downloads" path="Download/" />
     <!-- getExternalFilesDir()：DownloadManager 的默认落盘位置，必须显式声明才能被 FileProvider 分享 -->
     <external-files-path name="ext_files" path="." />
+    <!-- 智能体工作区与执行产物（分享/打开） -->
+    <files-path name="agent_workspace" path="agent_workspace/" />
+    <files-path name="agent_artifacts" path="agent_artifacts/" />
 </paths>
