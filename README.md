@@ -10,6 +10,7 @@ Kotlin + WebView 实现，把桌面版的浏览器内核与下载能力搬到手
 - **下载面板**：应用内下载与视频下载统一在一个底部面板里展示进度与操作
 - **视频下载**：HLS（`.m3u8`）与直链 mp4/webm，产物**统一为 MP4**，发布到公共 `Movies/MiniBrowser`（相册可见）
 - **暂停 / 恢复 / 重试**：下载中可暂停，已下载内容保留；失败可从断点重试，不必从头再来
+- **书签云同步**：设置里填写 WebDAV 地址/账号/应用密码后可开启，与桌面端 MiniBrowser 共用远端 `bookmarks.json` 双向同步书签（含删除、重命名、移动传播）
 
 ## 技术栈
 
@@ -69,6 +70,14 @@ MediaMuxer 无损              MediaCodec → H.264 + AAC
 两者都只在「数据完整落盘」这个安全边界上记断点。这一点很关键：传输链路可能出现
 「中途丢 1 个字节、长度却看着正常」的坏数据，此时已收部分**不是合法前缀**，
 拿它补尾只会把长度凑齐而内容依旧错位（详见 `HttpFetcher` 的注释）。
+
+## 书签 WebDAV 同步
+
+- 设置页「书签云同步（WebDAV）」填写地址（如坚果云 `https://dav.jianguoyun.com/dav/MiniBrowser`，目录需提前在云端创建）、用户名和应用密码，保存后点「立即同步」；或勾选开关开启。
+- 配置存 `SharedPreferences("mb_webdav_sync")`，应用密码用 Android Keystore AES-GCM 加密；上次同步快照存 `filesDir/webdav-sync-base.json`。
+- 远端文件与桌面端相同：`<WebDAV 目录>/bookmarks.json`（三路合并算法见 `manager/BookmarkMerge.kt`，与桌面 `webdav-core.js` 同口径）。
+- 触发时机：应用启动后延迟一次、本地书签变更后去抖 1.5 秒、设置页手动同步。
+- 只用标准 `GET/PUT/DELETE`（`HttpURLConnection` 不支持 PROPFIND/MKCOL），因此不列目录、不自动建目录。
 
 ## 构建
 

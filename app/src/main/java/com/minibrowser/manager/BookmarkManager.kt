@@ -17,10 +17,16 @@ import java.util.UUID
  */
 class BookmarkManager private constructor(context: Context) {
 
+    private val appContext: Context = context.applicationContext
+
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences("mb_settings", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("mb_settings", Context.MODE_PRIVATE)
 
     private var root: Folder = load()
+
+    // 同步写回本地书签树时置 true：只落盘不反向触发云端同步，避免自触发循环
+    @Volatile
+    private var suppressSyncNotify = false
 
     // ---- 持久化 ----
     private fun load(): Folder {
@@ -40,7 +46,26 @@ class BookmarkManager private constructor(context: Context) {
     }
 
     fun save() {
+        persist()
+        if (!suppressSyncNotify) WebdavSyncManager.peek()?.onLocalBookmarksChanged()
+    }
+
+    private fun persist() {
         prefs.edit().putString(KEY_BOOKMARKS, toJson(root).toString()).apply()
+    }
+
+    /** 导出当前书签树 JSON（同步用）。 */
+    fun exportRootJson(): JSONObject = toJson(root)
+
+    /** 用云端合并结果替换本地书签树（静默落盘，不触发同步）。 */
+    fun replaceFromSync(rootJson: JSONObject) {
+        root = fromJson(rootJson)
+        suppressSyncNotify = true
+        try {
+            persist()
+        } finally {
+            suppressSyncNotify = false
+        }
     }
 
     // ---- JSON 序列化（与 Electron 版结构一致：folder/bookmark）----

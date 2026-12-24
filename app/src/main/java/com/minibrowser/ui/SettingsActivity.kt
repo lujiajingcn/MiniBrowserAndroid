@@ -19,6 +19,7 @@ import com.minibrowser.R
 import com.minibrowser.manager.BookmarkManager
 import com.minibrowser.manager.HistoryManager
 import com.minibrowser.manager.SettingsManager
+import com.minibrowser.manager.WebdavSyncManager
 
 /**
  * 设置（对应 Electron 版 settings-panel）。
@@ -31,6 +32,13 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var history: HistoryManager
     private lateinit var homeEdit: EditText
     private lateinit var dlLabel: TextView
+    private lateinit var syncMgr: WebdavSyncManager
+    private lateinit var syncUrlEdit: EditText
+    private lateinit var syncUserEdit: EditText
+    private lateinit var syncPassEdit: EditText
+    private lateinit var syncEnabledSwitch: SwitchCompat
+    private lateinit var syncStatusLabel: TextView
+    private lateinit var syncNowBtn: Button
 
     private lateinit var dirLauncher: ActivityResultLauncher<Intent>
     private lateinit var importLauncher: ActivityResultLauncher<Intent>
@@ -53,6 +61,7 @@ class SettingsActivity : AppCompatActivity() {
         setupSwitches()
         setupDownloadsDir()
         setupDataActions()
+        setupSync()
     }
 
     private fun registerLaunchers() {
@@ -188,6 +197,91 @@ class SettingsActivity : AppCompatActivity() {
                 }
             )
         }
+    }
+
+    private fun setupSync() {
+        syncMgr = WebdavSyncManager.getInstance(application)
+        syncUrlEdit = findViewById(R.id.setSyncUrl)
+        syncUserEdit = findViewById(R.id.setSyncUser)
+        syncPassEdit = findViewById(R.id.setSyncPass)
+        syncEnabledSwitch = findViewById(R.id.setSyncEnabled)
+        syncStatusLabel = findViewById(R.id.setSyncStatus)
+        syncNowBtn = findViewById(R.id.setSyncNow)
+
+        syncUrlEdit.setText(syncMgr.url)
+        syncUserEdit.setText(syncMgr.username)
+        syncPassEdit.hint = getString(if (syncMgr.hasPassword) R.string.sync_pass_saved else R.string.sync_pass_hint)
+        syncEnabledSwitch.isChecked = syncMgr.enabled
+        syncStatusLabel.text = syncMgr.statusText()
+
+        syncEnabledSwitch.setOnCheckedChangeListener { _, want ->
+            if (want == syncMgr.enabled) return@setOnCheckedChangeListener
+            val err = applySyncInputs(want)
+            if (err != null) {
+                // 回滚开关（监听器会再次进入，但此时 want == syncMgr.enabled 会直接返回）
+                syncEnabledSwitch.isChecked = !want
+                toast("开启同步失败：$err")
+            } else {
+                toast(if (want) "已开启多设备书签同步" else "已关闭多设备书签同步")
+                refreshSyncUi()
+            }
+        }
+
+        findViewById<Button>(R.id.setSyncSave).setOnClickListener {
+            val err = applySyncInputs(syncEnabledSwitch.isChecked)
+            if (err != null) {
+                toast("保存同步设置失败：$err")
+            } else {
+                toast("同步设置已保存")
+                refreshSyncUi()
+            }
+        }
+
+        syncNowBtn.setOnClickListener {
+            val err = applySyncInputs(syncEnabledSwitch.isChecked)
+            if (err != null) {
+                toast("同步设置不完整：$err")
+                return@setOnClickListener
+            }
+            refreshSyncUi()
+            syncNowBtn.isEnabled = false
+            syncStatusLabel.text = "正在同步…"
+            syncMgr.syncNow { r ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    syncNowBtn.isEnabled = true
+                    syncStatusLabel.text = syncMgr.statusText()
+                    toast(if (r.ok) "同步完成：${r.message}" else "同步失败：${r.message}")
+                }
+            }
+        }
+    }
+
+    /** 把界面输入保存到同步配置；成功返回 null，失败返回错误文案。 */
+    private fun applySyncInputs(enable: Boolean): String? {
+        val pw = syncPassEdit.text.toString()
+        val err = syncMgr.setConfig(
+            syncUrlEdit.text.toString(),
+            syncUserEdit.text.toString(),
+            if (pw.isEmpty()) null else pw,
+            enable
+        )
+        if (err == null) {
+            if (pw.isNotEmpty()) {
+                syncPassEdit.setText("")
+                syncPassEdit.hint = getString(R.string.sync_pass_saved)
+            }
+            val normalized = syncMgr.url
+            if (syncUrlEdit.text.toString().trim() != normalized) syncUrlEdit.setText(normalized)
+            if (syncUserEdit.text.toString() != syncMgr.username) syncUserEdit.setText(syncMgr.username)
+        }
+        return err
+    }
+
+    private fun refreshSyncUi() {
+        syncEnabledSwitch.isChecked = syncMgr.enabled
+        syncStatusLabel.text = syncMgr.statusText()
+        syncPassEdit.hint = getString(if (syncMgr.hasPassword) R.string.sync_pass_saved else R.string.sync_pass_hint)
     }
 
     override fun onPause() {

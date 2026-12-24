@@ -92,4 +92,17 @@
 
     <string name="dl_open">打开</string>
     <string name="dl_folder">打开文件夹</string>
+
+    <string name="setting_sync_title">书签云同步（WebDAV）</string>
+    <string name="setting_sync_url">WebDAV 地址</string>
+    <string name="setting_sync_user">同步用户名</string>
+    <string name="setting_sync_pass">应用密码</string>
+    <string name="setting_sync_enabled">开启多设备书签同步</string>
+    <string name="sync_url_hint">https://dav.jianguoyun.com/dav/MiniBrowser</string>
+    <string name="sync_user_hint">WebDAV 账号</string>
+    <string name="sync_pass_hint">服务商的应用密码</string>
+    <string name="sync_pass_saved">已保存（留空不改）</string>
+    <string name="sync_save">保存</string>
+    <string name="sync_now">立即同步</string>
+    <string name="sync_never">尚未同步</string>
 </resources>

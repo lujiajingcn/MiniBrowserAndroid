@@ -2,6 +2,7 @@ package com.minibrowser
 
 import android.app.Application
 import com.minibrowser.manager.SettingsManager
+import com.minibrowser.manager.WebdavSyncManager
 import androidx.appcompat.app.AppCompatDelegate
 
 /**
@@ -13,6 +14,8 @@ class MiniBrowserApp : Application() {
     override fun onCreate() {
         super.onCreate()
         applyTheme()
+        // 初始化书签云同步实例（BookmarkManager.save() 通过它去抖触发同步），启动后延迟同步一次
+        WebdavSyncManager.getInstance(this).scheduleSync(2500L)
     }
 
     private fun applyTheme() {
