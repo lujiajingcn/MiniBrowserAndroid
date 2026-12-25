@@ -22,6 +22,14 @@ class BrowserWebView(context: android.content.Context, private val host: Host) :
     interface Host {
         fun onOpenLinkNewTab(url: String)
         fun onVideosReported(json: String, webView: BrowserWebView)
+        /** 页面选区变化（查词 / 文字收藏浮动条） */
+        fun onSelectionReported(text: String, webView: BrowserWebView)
+        /** 页面滚动位置（阅读进度） */
+        fun onScrollReported(y: Float, scrollHeight: Float, viewportHeight: Float, webView: BrowserWebView)
+        /** 点读取词 */
+        fun onLookupWord(word: String, webView: BrowserWebView)
+        /** 网络请求嗅探到的媒体资源（对应桌面端 video-sniff.js） */
+        fun onSniffedMedia(url: String, kind: String, webView: BrowserWebView)
         fun onPageStarted(webView: BrowserWebView, url: String)
         fun onPageFinished(webView: BrowserWebView, url: String)
         fun onProgressChanged(webView: BrowserWebView, progress: Int)
@@ -52,8 +60,20 @@ class BrowserWebView(context: android.content.Context, private val host: Host) :
 
     private val bridge = MiniBrowserJsBridge(
         onOpenLink = { url -> host.onOpenLinkNewTab(url) },
-        onVideos = { json -> host.onVideosReported(json, this) }
+        onVideos = { json -> host.onVideosReported(json, this) },
+        onSelection = { text -> host.onSelectionReported(text, this) },
+        onScroll = { y, sh, vh -> host.onScrollReported(y, sh, vh, this) },
+        onLookupWord = { word -> host.onLookupWord(word, this) }
     )
+
+    private val sniffedUrls = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    // 页面增强开关状态（导航后按状态重放到新文档，对应桌面端 dom-ready 的 force 重注入）
+    private var deboldOn = false
+    private var grayscaleOn = false
+    private var plainTextOn = false
+    private var eraserOn = false
+    private var pointReadOn = false
 
     init {
         configureSettings()
@@ -105,10 +125,68 @@ class BrowserWebView(context: android.content.Context, private val host: Host) :
         loadDataWithBaseURL(baseUrl, html, "text/html", "utf-8", null)
     }
 
-    /** 注入视频探测 + 链接拦截脚本，并在每页加载后刷新 MB_OPEN_NEW_TAB 开关。 */
+    /** 注入视频探测 + 链接拦截 + 选区/滚动/点读观察脚本，并重放页面增强开关。 */
     fun injectDetection(openInNewTab: Boolean) {
         evaluateJavascript("window.MB_OPEN_NEW_TAB = ${if (openInNewTab) "true" else "false"};", null)
         evaluateJavascript(VideoDetector.SCRIPT, null)
+        evaluateJavascript(PageEnhance.OBSERVER_SCRIPT, null)
+        reapplyEnhancements()
+    }
+
+    // ---------------- 页面增强（去粗体 / 黑白 / 纯文本 / 橡皮擦 / 点读） ----------------
+    fun applyDebold(on: Boolean) {
+        deboldOn = on
+        evaluateJavascript(PageEnhance.debold(on), null)
+    }
+
+    fun applyGrayscale(on: Boolean) {
+        grayscaleOn = on
+        evaluateJavascript(PageEnhance.grayscale(on), null)
+    }
+
+    fun applyPlainText(on: Boolean) {
+        plainTextOn = on
+        evaluateJavascript(PageEnhance.plainText(on), null)
+    }
+
+    fun applyEraser(on: Boolean) {
+        eraserOn = on
+        evaluateJavascript(PageEnhance.eraser(on), null)
+    }
+
+    fun setPointRead(on: Boolean) {
+        pointReadOn = on
+        evaluateJavascript("window.__mbPointRead = ${if (on) "true" else "false"};", null)
+    }
+
+    val isDebold: Boolean get() = deboldOn
+    val isGrayscale: Boolean get() = grayscaleOn
+    val isPlainText: Boolean get() = plainTextOn
+    val isEraser: Boolean get() = eraserOn
+    val isPointRead: Boolean get() = pointReadOn
+
+    /** 导航完成后把当前生效的页面增强重放到新文档（注入的样式/覆盖层随导航丢失）。 */
+    private fun reapplyEnhancements() {
+        if (deboldOn) evaluateJavascript(PageEnhance.debold(true), null)
+        if (grayscaleOn) evaluateJavascript(PageEnhance.grayscale(true), null)
+        if (plainTextOn) evaluateJavascript(PageEnhance.plainText(true), null)
+        if (eraserOn) evaluateJavascript(PageEnhance.eraser(true), null)
+        evaluateJavascript("window.__mbPointRead = ${if (pointReadOn) "true" else "false"};", null)
+    }
+
+    /** 读取当前页面选中文字（用于「查词 / 收藏选中文字」菜单入口）。 */
+    fun getSelection(callback: (String) -> Unit) {
+        evaluateJavascript("(window.MB_getSelection ? window.MB_getSelection() : '')") { raw ->
+            val text = runCatching { org.json.JSONTokener(raw).nextValue() as? String ?: "" }
+                .getOrDefault("")
+            callback(text)
+        }
+    }
+
+    /** 按比例恢复阅读位置（0..1）。 */
+    fun scrollToRatio(ratio: Float) {
+        val r = ratio.coerceIn(0f, 1f)
+        evaluateJavascript("if(window.MB_scrollToRatio) window.MB_scrollToRatio($r);", null)
     }
 
     fun setZoomPercent(percent: Int) {
@@ -156,9 +234,23 @@ class BrowserWebView(context: android.content.Context, private val host: Host) :
             return true
         }
 
+        override fun shouldInterceptRequest(
+            view: WebView, request: WebResourceRequest
+        ): android.webkit.WebResourceResponse? {
+            val url = request.url?.toString() ?: ""
+            if (url.startsWith("http://", true) || url.startsWith("https://", true)) {
+                val kind = sniffKind(url)
+                if (kind != null && sniffedUrls.add(url)) {
+                    host.onSniffedMedia(url, kind, this@BrowserWebView)
+                }
+            }
+            return super.shouldInterceptRequest(view, request)
+        }
+
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             tabUrl = url
             isLoading = true
+            sniffedUrls.clear()
             this@BrowserWebView.pageFavicon = favicon
             host.onPageStarted(this@BrowserWebView, url)
         }
@@ -167,7 +259,7 @@ class BrowserWebView(context: android.content.Context, private val host: Host) :
             isLoading = false
             tabUrl = url
             host.onPageFinished(this@BrowserWebView, url)
-            // 页面加载完成后注入探测脚本，并对当前开关同步一次
+            // 页面加载完成后注入探测/观察脚本，并对当前开关同步一次
             injectDetection(host.openLinksInNewTab())
             host.applySiteZoom(this@BrowserWebView, url)
         }
@@ -222,6 +314,21 @@ class BrowserWebView(context: android.content.Context, private val host: Host) :
     companion object {
         const val CHROME_MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+        /** 按 URL 扩展名识别媒体资源类型（对应桌面端 video-sniff-core 的判定规则）。 */
+        fun sniffKind(url: String): String? {
+            val u = url.lowercase()
+            return when {
+                u.contains(".m3u8") -> "hls"
+                Regex("\\.mpd([?#]|$)").containsMatchIn(u) -> "dash"
+                Regex("\\.(mp4|m4v)([?#]|$)").containsMatchIn(u) -> "mp4"
+                Regex("\\.webm([?#]|$)").containsMatchIn(u) -> "webm"
+                Regex("\\.flv([?#]|$)").containsMatchIn(u) -> "flv"
+                Regex("\\.mkv([?#]|$)").containsMatchIn(u) -> "mkv"
+                Regex("\\.(mp3|m4a|aac|wav|ogg|opus)([?#]|$)").containsMatchIn(u) -> "audio"
+                else -> null
+            }
+        }
     }
 }
 

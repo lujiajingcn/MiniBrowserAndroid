@@ -9,6 +9,15 @@
     android:paddingStart="8dp"
     android:paddingEnd="8dp">
 
+    <ImageView
+        android:id="@+id/bmFavicon"
+        android:layout_width="20dp"
+        android:layout_height="20dp"
+        android:paddingEnd="4dp"
+        android:scaleType="fitCenter"
+        android:contentDescription="@null"
+        android:visibility="gone" />
+
     <TextView
         android:id="@+id/bmIcon"
         android:layout_width="wrap_content"

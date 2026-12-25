@@ -39,6 +39,8 @@ object VideoDetector {
   }
   document.addEventListener('click', function(e){
     if(e.button!==0) return;
+    // 橡皮擦激活时让路：否则点链接会先开新标签，之后橡皮擦才删除元素
+    try{ if(document.documentElement && document.documentElement.getAttribute('data-mb-eraser')==='1') return; }catch(_){}
     var a=findAnchor(e.composedPath?e.composedPath():[e.target]);
     if(!a) return;
     var href=a.href;
@@ -62,7 +64,12 @@ object VideoDetector {
   function classify(url){
     if(!url) return 'other';
     if(/m3u8/i.test(url)) return 'hls';
+    if(/\.mpd(\?|${'$'})/i.test(url)) return 'dash';
     if(/\.(mp4|m4v)(\?|${'$'})/i.test(url)) return 'mp4';
+    if(/\.webm(\?|${'$'})/i.test(url)) return 'webm';
+    if(/\.flv(\?|${'$'})/i.test(url)) return 'flv';
+    if(/\.mkv(\?|${'$'})/i.test(url)) return 'mkv';
+    if(/\.(mp3|m4a|aac|wav|ogg|opus)(\?|${'$'})/i.test(url)) return 'audio';
     return 'other';
   }
   function collectSources(v){
@@ -77,7 +84,8 @@ object VideoDetector {
   }
   function scanM3u8(){
     try{ var es=performance.getEntriesByType('resource');
-      for(var i=0;i<es.length;i++){ var n=es[i].name; if(/m3u8/i.test(n) && capturedM3u8.indexOf(n)<0) capturedM3u8.push(n); }
+      for(var i=0;i<es.length;i++){ var n=es[i].name;
+        if(/(m3u8|\.mpd(\?|${'$'}))/i.test(n) && capturedM3u8.indexOf(n)<0) capturedM3u8.push(n); }
     }catch(e){}
   }
   function scanVideos(){

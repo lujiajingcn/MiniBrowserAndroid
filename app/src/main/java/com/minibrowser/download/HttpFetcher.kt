@@ -81,7 +81,7 @@ object HttpFetcher {
         rangeEnd: Long?,
         identityEncoding: Boolean
     ): HttpURLConnection {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = com.minibrowser.manager.ProxyConfig.open(url)
         conn.instanceFollowRedirects = true
         conn.connectTimeout = CONNECT_TIMEOUT_MS
         conn.readTimeout = READ_TIMEOUT_MS

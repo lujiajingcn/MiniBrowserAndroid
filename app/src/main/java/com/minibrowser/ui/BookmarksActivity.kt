@@ -7,7 +7,11 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -19,11 +23,12 @@ import com.minibrowser.manager.SettingsManager
 import com.minibrowser.model.BmNode
 import com.minibrowser.model.Bookmark
 import com.minibrowser.model.Folder
+import com.minibrowser.util.FaviconLoader
 
 /**
  * 收藏夹管理（对应 Electron 版书签弹出层 + 管理入口）。
- * 文件夹树逐层进入，支持新建文件夹 / 重命名 / 删除 / 收藏当前页，
- * 点击书签在浏览器中打开。
+ * 文件夹树逐层进入，支持新建文件夹 / 重命名 / 删除 / 收藏当前页；
+ * 书签支持编辑标题与地址、显示站点 favicon，点击在浏览器中打开。
  */
 class BookmarksActivity : AppCompatActivity() {
 
@@ -96,12 +101,45 @@ class BookmarksActivity : AppCompatActivity() {
     }
 
     private fun addCurrent() {
-        // 从 MainActivity 传入当前页（通过 EXTRA）；未传则用主页占位
         val url = intent.getStringExtra(EXTRA_URL) ?: settings.homeUrl
         val title = intent.getStringExtra(EXTRA_TITLE) ?: url
         if (bm.addBookmark(currentFolder, title, url)) {
             render()
+            toast(getString(R.string.toast_bookmarked))
+        } else {
+            toast(getString(R.string.toast_already_bookmarked))
         }
+    }
+
+    private fun editBookmark(bookmark: Bookmark) {
+        val pad = (24 * resources.displayMetrics.density).toInt()
+        val titleEdit = EditText(this).apply {
+            hint = "标题"
+            setText(bookmark.title)
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+        val urlEdit = EditText(this).apply {
+            hint = "网址"
+            setText(bookmark.url)
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(titleEdit)
+            addView(urlEdit)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("编辑书签")
+            .setView(box)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                if (bm.updateBookmark(bookmark, titleEdit.text.toString(), urlEdit.text.toString())) {
+                    render()
+                } else {
+                    toast("网址为空或已存在")
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun openInBrowser(url: String) {
@@ -111,6 +149,8 @@ class BookmarksActivity : AppCompatActivity() {
                 .setData(Uri.parse(url))
         )
     }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
     inner class Adapter : RecyclerView.Adapter<Adapter.VH>() {
         override fun getItemCount(): Int = currentFolder.children.size
@@ -122,6 +162,10 @@ class BookmarksActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val node = currentFolder.children[position]
+            holder.icon.visibility = View.VISIBLE
+            holder.title.visibility = View.VISIBLE
+            holder.favicon.visibility = View.GONE
+            holder.favicon.tag = null
             when (node) {
                 is Folder -> {
                     holder.icon.text = "📁"
@@ -162,10 +206,20 @@ class BookmarksActivity : AppCompatActivity() {
                     holder.icon.text = "🔗"
                     holder.title.text = node.title
                     holder.url.text = node.url
-                    holder.rename.visibility = View.GONE
+                    FaviconLoader.load(this@BookmarksActivity, node.url, holder.favicon) { ok ->
+                        if (ok) holder.icon.visibility = View.GONE
+                    }
+                    holder.rename.visibility = View.VISIBLE
+                    holder.rename.setOnClickListener { editBookmark(node) }
                     holder.delete.setOnClickListener {
-                        bm.removeBookmarkByUrl(node.url)
-                        render()
+                        AlertDialog.Builder(this@BookmarksActivity)
+                            .setMessage("删除书签「${node.title.ifEmpty { node.url }}」？")
+                            .setPositiveButton(android.R.string.ok) { _, _ ->
+                                bm.removeBookmarkByUrl(node.url)
+                                render()
+                            }
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show()
                     }
                     holder.itemView.setOnClickListener { openInBrowser(node.url) }
                 }
@@ -173,6 +227,7 @@ class BookmarksActivity : AppCompatActivity() {
         }
 
         inner class VH(v: View) : RecyclerView.ViewHolder(v) {
+            val favicon: ImageView = v.findViewById(R.id.bmFavicon)
             val icon: TextView = v.findViewById(R.id.bmIcon)
             val title: TextView = v.findViewById(R.id.bmTitle)
             val url: TextView = v.findViewById(R.id.bmUrl)

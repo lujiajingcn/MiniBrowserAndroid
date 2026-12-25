@@ -1,17 +1,26 @@
 package com.minibrowser.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
-import android.provider.OpenableColumns
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.speech.tts.TextToSpeech
 import android.view.ContextMenu
 import android.view.Menu
 import android.view.View
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
@@ -21,6 +30,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -31,33 +41,50 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.minibrowser.R
+import com.minibrowser.agent.AgentHost
+import com.minibrowser.agent.AgentHostHolder
+import com.minibrowser.agent.AgentTab
+import com.minibrowser.agent.AgentTools
+import com.minibrowser.download.DashRep
+import com.minibrowser.download.M3u8Variant
 import com.minibrowser.download.SourceKind
 import com.minibrowser.download.VideoDownloadManager
 import com.minibrowser.download.VideoRequest
+import com.minibrowser.download.VimeoResolver
 import com.minibrowser.manager.AppDownloadManager
 import com.minibrowser.manager.BookmarkManager
+import com.minibrowser.manager.DictionaryManager
 import com.minibrowser.manager.HistoryManager
+import com.minibrowser.manager.ReadingProgressManager
 import com.minibrowser.manager.SettingsManager
+import com.minibrowser.manager.TextClipManager
 import com.minibrowser.model.Bookmark
 import com.minibrowser.model.Folder
 import com.minibrowser.web.BrowserWebView
+import com.minibrowser.web.DocConverter
 import com.minibrowser.web.LocalFileKind
 import com.minibrowser.web.MarkdownConverter
 import com.minibrowser.web.hostOf
 import com.minibrowser.web.normalizeUrl
 import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 主浏览器界面（对应 Electron 版 renderer.js + main.js 的外壳部分）。
  * 管理多标签页 WebView、工具栏、地址栏、标签条、收藏夹栏、查找条、下载面板、上下文菜单与主题。
  */
-class MainActivity : AppCompatActivity(), BrowserWebView.Host {
+class MainActivity : AppCompatActivity(), BrowserWebView.Host, AgentHost {
 
     private lateinit var settings: SettingsManager
     private lateinit var bookmarks: BookmarkManager
     private lateinit var history: HistoryManager
+    private lateinit var reading: ReadingProgressManager
 
     private lateinit var webContainer: FrameLayout
     private lateinit var urlInput: EditText
@@ -69,6 +96,31 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     private lateinit var findCount: TextView
     private lateinit var btnReload: Button
     private lateinit var btnBookmark: Button
+    private lateinit var selectionBar: LinearLayout
+
+    /** 最近一次页面选区上报的文字（划词浮动条 / 词典卡片 / 文字收藏共用）。 */
+    private var lastSelectionText = ""
+    private val selectionHandler = Handler(Looper.getMainLooper())
+    private val hideSelectionRunnable = Runnable {
+        if (::selectionBar.isInitialized) selectionBar.visibility = View.GONE
+        lastSelectionText = ""
+    }
+
+    // 阅读进度计时器（前台每 10 秒结算一次当前页阅读时长）
+    private val readingHandler = Handler(Looper.getMainLooper())
+    private var lastReadingTick = 0L
+    private val readingTickRunnable = object : Runnable {
+        override fun run() {
+            flushReadingTime()
+            readingHandler.postDelayed(this, 10_000)
+        }
+    }
+
+    private var tts: TextToSpeech? = null
+    private var pendingSpeak: String? = null
+
+    data class DownloadAsk(val url: String, val ua: String, val mime: String, val name: String)
+    private var pendingDownloadAsk: DownloadAsk? = null
 
     private val tabs = mutableListOf<BrowserWebView>()
     private var active: BrowserWebView? = null
@@ -88,11 +140,15 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     /** 视频请求序号：连续多次点击「下载视频」时只认最后一次。 */
     private var videoRequestSeq = 0
 
+    /** 网络请求嗅探到的媒体源：webview -> ("kind\nurl") 集合（对应桌面端 video-sniff）。 */
+    private val sniffedMedia = java.util.concurrent.ConcurrentHashMap<BrowserWebView, MutableSet<String>>()
+
     /** 网页 <input type="file"> 的回调暂存 */
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
     private lateinit var openFileLauncher: ActivityResultLauncher<Array<String>>
     private lateinit var requestPermissionLauncher: ActivityResultLauncher<String>
+    private lateinit var createDocLauncher: ActivityResultLauncher<Intent>
 
     data class VideoSource(val url: String, val kind: String)
     data class VideoEntry(val sources: List<VideoSource>, val title: String)
@@ -100,10 +156,12 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        AgentHostHolder.host = this
 
         settings = SettingsManager.getInstance(this)
         bookmarks = BookmarkManager.getInstance(this)
         history = HistoryManager.getInstance(this)
+        reading = ReadingProgressManager.getInstance(this)
         AppDownloadManager.init(this)
         VideoDownloadManager.init(this)
 
@@ -117,6 +175,7 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         findCount = findViewById(R.id.findCount)
         btnReload = findViewById(R.id.btnReload)
         btnBookmark = findViewById(R.id.btnBookmark)
+        selectionBar = findViewById(R.id.selectionBar)
 
         fileChooserLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
             val cb = fileChooserCallback ?: return@registerForActivityResult
@@ -135,9 +194,23 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
             if (uri != null) openLocalFileFromUri(uri)
         }
         requestPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+        // 下载前询问保存位置：用户在系统文件选择器里选定保存位置后，用自研下载写入该 Uri
+        createDocLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+            val req = pendingDownloadAsk
+            pendingDownloadAsk = null
+            val uri = r.data?.data
+            if (r.resultCode == RESULT_OK && uri != null && req != null) {
+                AppDownloadManager.enqueueToUri(this, req.url, req.ua, req.mime, req.name, uri)
+                toast(getString(R.string.toast_download_started))
+                showDownloadsSheet()
+            } else if (req != null) {
+                toast("已取消下载")
+            }
+        }
 
         wireToolbar()
         wireFindBar()
+        wireSelectionBar()
         wireBack()
         renderBookmarkBar()
 
@@ -180,6 +253,23 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         renderBookmarkBar()
         updateBookmarkStar(active?.tabUrl ?: "")
         renderTabStrip()
+        // 阅读进度计时：前台期间每 10 秒把时长结算到当前页
+        lastReadingTick = SystemClock.elapsedRealtime()
+        readingHandler.removeCallbacks(readingTickRunnable)
+        readingHandler.postDelayed(readingTickRunnable, 10_000)
+    }
+
+    private fun flushReadingTime() {
+        val now = SystemClock.elapsedRealtime()
+        if (lastReadingTick > 0L) {
+            val delta = (now - lastReadingTick) / 1000L
+            lastReadingTick = now
+            if (delta > 0L) {
+                active?.let { wv ->
+                    reading.addReadingTime(wv.tabUrl, wv.tabTitle, delta)
+                }
+            }
+        }
     }
 
     // ---------------- 返回键 ----------------
@@ -187,6 +277,11 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 val wv = active
+                if (wv?.isEraser == true) {
+                    wv.applyEraser(false)
+                    toast("已退出橡皮擦")
+                    return
+                }
                 when {
                     wv?.canGoBack() == true -> wv.goBack()
                     tabs.size > 1 -> closeTab(wv!!)
@@ -223,6 +318,9 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     }
 
     private fun showOverflowMenu(anchor: View) {
+        val wv = active
+        val eraserOn = wv?.isEraser == true
+        val plainOn = wv?.isPlainText == true
         PopupMenu(this, anchor).apply {
             menu.apply {
                 add(Menu.NONE, 1, Menu.NONE, R.string.menu_new_tab)
@@ -233,6 +331,14 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
                 add(Menu.NONE, 6, Menu.NONE, R.string.menu_save_page)
                 add(Menu.NONE, 7, Menu.NONE, R.string.menu_video_download)
                 add(Menu.NONE, 8, Menu.NONE, R.string.menu_share)
+                add(Menu.NONE, 14, Menu.NONE, R.string.menu_saved_pages)
+                add(Menu.NONE, 15, Menu.NONE, R.string.menu_text_clips)
+                add(Menu.NONE, 21, Menu.NONE, R.string.menu_agent)
+                add(Menu.NONE, 16, Menu.NONE, if (eraserOn) R.string.menu_eraser_exit else R.string.menu_eraser)
+                add(Menu.NONE, 17, Menu.NONE, if (settings.debold) R.string.menu_debold_exit else R.string.menu_debold)
+                add(Menu.NONE, 18, Menu.NONE, if (settings.grayscale) R.string.menu_grayscale_exit else R.string.menu_grayscale)
+                add(Menu.NONE, 19, Menu.NONE, if (plainOn) R.string.menu_plaintext_exit else R.string.menu_plaintext)
+                add(Menu.NONE, 20, Menu.NONE, if (settings.pointRead) R.string.menu_point_read_exit else R.string.menu_point_read)
                 add(Menu.NONE, 9, Menu.NONE, "放大")
                 add(Menu.NONE, 10, Menu.NONE, "缩小")
                 add(Menu.NONE, 11, Menu.NONE, "重置缩放")
@@ -254,10 +360,224 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
                     11 -> changeZoom(0)
                     12 -> startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
                     13 -> openFileLauncher.launch(arrayOf("*/*"))
+                    14 -> startActivity(Intent(this@MainActivity, SavedPagesActivity::class.java))
+                    15 -> startActivity(Intent(this@MainActivity, TextClipsActivity::class.java))
+                    21 -> startActivity(Intent(this@MainActivity, AgentActivity::class.java))
+                    16 -> toggleEraser()
+                    17 -> toggleDebold()
+                    18 -> toggleGrayscale()
+                    19 -> togglePlainText()
+                    20 -> togglePointRead()
                 }
                 true
             }
             show()
+        }
+    }
+
+    // ---------------- 页面增强开关 ----------------
+    private fun toggleEraser() {
+        val wv = active ?: return
+        val next = !wv.isEraser
+        // 橡皮擦同一时间只作用于一个标签，避免多个页面误删元素
+        if (next) tabs.forEach { if (it !== wv && it.isEraser) it.applyEraser(false) }
+        wv.applyEraser(next)
+        toast(if (next) "橡皮擦已开启：点击页面元素即可删除" else "已退出橡皮擦")
+    }
+
+    private fun toggleDebold() {
+        settings.debold = !settings.debold
+        tabs.forEach { it.applyDebold(settings.debold) }
+        toast(if (settings.debold) "已去除粗体" else "已恢复粗体")
+    }
+
+    private fun toggleGrayscale() {
+        settings.grayscale = !settings.grayscale
+        tabs.forEach { it.applyGrayscale(settings.grayscale) }
+        toast(if (settings.grayscale) "已开启黑白模式" else "已退出黑白模式")
+    }
+
+    private fun togglePlainText() {
+        val wv = active ?: return
+        val next = !wv.isPlainText
+        wv.applyPlainText(next)
+        toast(if (next) "已切换为纯文本视图" else "已恢复原始页面")
+    }
+
+    private fun togglePointRead() {
+        settings.pointRead = !settings.pointRead
+        tabs.forEach { it.setPointRead(settings.pointRead) }
+        toast(if (settings.pointRead) "点读已开启：点击英文单词查词" else "已退出点读模式")
+    }
+
+    // ---------------- 划词浮动条 / 离线词典 / 文字收藏 ----------------
+    private fun wireSelectionBar() {
+        selectionBar.findViewById<Button>(R.id.btnSelDict).setOnClickListener {
+            val text = lastSelectionText.trim()
+            if (text.isEmpty()) { toast("请先选中文字"); return@setOnClickListener }
+            lookupAndShowDictionary(text)
+        }
+        selectionBar.findViewById<Button>(R.id.btnSelClip).setOnClickListener {
+            val fallback = lastSelectionText.trim()
+            // 优先向页面实时取完整选区（上报的文本有长度上限）；页面选区已丢失则退回上报文本
+            val wv = active
+            if (wv != null) {
+                wv.getSelection { live ->
+                    val text = live.trim().ifEmpty { fallback }
+                    if (text.isEmpty()) toast("请先选中文字") else saveSelectionClip(text)
+                }
+            } else if (fallback.isNotEmpty()) {
+                saveSelectionClip(fallback)
+            }
+        }
+        selectionBar.findViewById<Button>(R.id.btnSelClose).setOnClickListener {
+            selectionBar.visibility = View.GONE
+            lastSelectionText = ""
+        }
+    }
+
+    private fun showSelectionBar(text: String) {
+        selectionHandler.removeCallbacks(hideSelectionRunnable)
+        if (text.trim().isEmpty()) {
+            selectionHandler.postDelayed(hideSelectionRunnable, 1200)
+            return
+        }
+        lastSelectionText = text
+        selectionBar.visibility = View.VISIBLE
+    }
+
+    private fun saveSelectionClip(text: String) {
+        val wv = active
+        val url = wv?.tabUrl ?: ""
+        val title = wv?.tabTitle ?: ""
+        Thread {
+            val err = TextClipManager.save(this, text, url, title)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (err == null) toast("已收藏到文字收藏")
+                else toast("收藏失败：$err")
+            }
+        }.start()
+    }
+
+    private fun lookupAndShowDictionary(raw: String) {
+        val word = raw.trim()
+        if (word.isEmpty()) return
+        Thread {
+            val res = DictionaryManager.lookup(this, word)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                showDictionaryDialog(word, res)
+            }
+        }.start()
+    }
+
+    private fun showDictionaryDialog(word: String, res: DictionaryManager.Result) {
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+        fun addText(text: String, size: Float, bold: Boolean = false, color: Int? = null) {
+            val tv = TextView(this).apply {
+                this.text = text
+                textSize = size
+                if (bold) setTypeface(null, Typeface.BOLD)
+                if (color != null) setTextColor(color)
+                setPadding(0, pad / 4, 0, pad / 4)
+            }
+            box.addView(tv)
+        }
+        if (res.ok == false) {
+            addText(word, 20f, bold = true)
+            addText("查词失败：${res.error.ifEmpty { "未知错误" }}", 13f)
+        } else {
+            val first = res.entries.firstOrNull()
+            val head = buildString {
+                append(word)
+                if (first != null && first.phonetic.isNotEmpty()) append("  /${first.phonetic}/")
+            }
+            addText(head, 20f, bold = true, color = Color.parseColor("#0969DA"))
+            if (first != null && first.tags.isNotEmpty()) {
+                addText(first.tags.joinToString(" · ").uppercase(Locale.ROOT), 11f)
+            }
+            if (res.found) {
+                res.entries.forEach { e ->
+                    addText(e.translation, 14f)
+                }
+                if (res.via == "lemma") {
+                    addText("（词形还原自 ${res.sw}）", 11f)
+                }
+            } else {
+                if (res.suggestions.isNotEmpty()) {
+                    addText("未收录，你是不是想查：", 13f)
+                    val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    res.suggestions.forEach { s ->
+                        val b = Button(this, null, 0, R.style.BookmarkChip).apply {
+                            text = s
+                            setOnClickListener { lookupAndShowDictionary(s) }
+                        }
+                        row.addView(b)
+                    }
+                    box.addView(row)
+                } else {
+                    addText("离线词库未收录。", 13f)
+                }
+            }
+            // 操作按钮：朗读 / 复制释义 / 收藏
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            fun addAction(label: String, action: () -> Unit) {
+                actions.addView(Button(this, null, 0, R.style.BookmarkChip).apply {
+                    text = label
+                    textSize = 13f
+                    setOnClickListener { action() }
+                })
+            }
+            if (first != null) {
+                addAction("🔊 朗读") { speakEnglish(word) }
+                addAction("复制释义") {
+                    val txt = res.entries.joinToString("\n") { it.translation }
+                    val cm = getSystemService(ClipboardManager::class.java)
+                    cm.setPrimaryClip(ClipData.newPlainText("dict", txt))
+                    toast("已复制释义")
+                }
+            }
+            addAction("收藏") {
+                val text = lastSelectionText.ifEmpty { word }
+                saveSelectionClip(text)
+            }
+            box.addView(actions)
+        }
+        val scroll = ScrollView(this).apply { addView(box) }
+        MaterialAlertDialogBuilder(this)
+            .setView(scroll)
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun speakEnglish(text: String) {
+        try {
+            val engine = tts
+            if (engine != null) {
+                engine.language = Locale.US
+                engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mb-dict")
+                return
+            }
+            pendingSpeak = text
+            tts = TextToSpeech(this) { status ->
+                val t = tts ?: return@TextToSpeech
+                if (status == TextToSpeech.SUCCESS) {
+                    t.language = Locale.US
+                    pendingSpeak?.let {
+                        t.speak(it, TextToSpeech.QUEUE_FLUSH, null, "mb-dict")
+                        pendingSpeak = null
+                    }
+                } else {
+                    toast("朗读不可用")
+                }
+            }
+        } catch (_: Exception) {
+            toast("朗读不可用")
         }
     }
 
@@ -285,8 +605,12 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         tabs.add(wv)
         registerForContextMenu(wv)
         // 默认全站关闭 file: 访问（BrowserWebView 初始化里 allowFileAccess=false）；
-        // 只对「打开本地文件」产生的标签单独放开，避免普通网页获得本地文件读取能力。
-        if (localFile) wv.settings.allowFileAccess = true
+        // 只对「打开本地文件 / 已保存页面」产生的标签单独放开，避免普通网页获得本地文件读取能力。
+        if (localFile || url.startsWith("file:", ignoreCase = true)) wv.settings.allowFileAccess = true
+        // 套用全局页面增强开关（导航完成后 BrowserWebView 会按状态重放到新文档）
+        wv.applyDebold(settings.debold)
+        wv.applyGrayscale(settings.grayscale)
+        wv.setPointRead(settings.pointRead)
         if (convertedHtml != null) {
             // 内容转换通道（Markdown 等）：加载转换后的 HTML，baseUrl 指向源文件所在目录。
             val baseUrl = Uri.fromFile(File(url).parentFile ?: cacheDir).toString() + "/"
@@ -306,6 +630,15 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         }
         urlInput.setText(wv.tabUrl)
         updateBookmarkStar(wv.tabUrl)
+        // 切换标签时收起上一个页面的划词条
+        selectionHandler.removeCallbacks(hideSelectionRunnable)
+        selectionBar.visibility = View.GONE
+        lastSelectionText = ""
+        // 切换回已加载的标签时恢复该页的阅读位置
+        val saved = reading.get(wv.tabUrl)
+        if (saved != null && saved.ratio > 0.005f) {
+            wv.scrollToRatio(saved.ratio)
+        }
         renderTabStrip()
         saveSession()
     }
@@ -452,10 +785,14 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     // ---------------- 保存页面 ----------------
     private fun saveCurrentPage() {
         val wv = active ?: return
-        val dir = getExternalFilesDir("saved_pages") ?: filesDir
-        dir.mkdirs()
+        val dir = com.minibrowser.manager.SavedPagesManager.dir(this)
         val base = (wv.tabTitle.ifEmpty { "page" }).replace(Regex("[\\\\/:*?\"<>|]"), "_").take(60)
-        val path = File(dir, "$base.mhtml").absolutePath
+        var path = File(dir, "$base.mhtml").absolutePath
+        var seq = 1
+        while (File(path).exists()) {
+            path = File(dir, "$base ($seq).mhtml").absolutePath
+            seq++
+        }
         toast(getString(R.string.toast_save_started))
         wv.savePageTo(path) { result ->
             runOnUiThread {
@@ -471,6 +808,7 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     private fun pickVideoSource(sources: List<VideoSource>): VideoSource? {
         if (sources.isEmpty()) return null
         return sources.firstOrNull { it.kind.equals("hls", ignoreCase = true) }
+            ?: sources.firstOrNull { it.kind.equals("dash", ignoreCase = true) }
             ?: sources.firstOrNull { it.kind.equals("mp4", ignoreCase = true) }
             ?: sources.first()
     }
@@ -497,14 +835,44 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         }, 500)
     }
 
-    /** 消费当前页视频列表：标签已切换/页面已导航/数据不属于这个 webview 时按「无视频」处理。 */
+    /** 消费当前页视频列表：合并 DOM 探测 + 网络请求嗅探；空时尝试 Vimeo 解析。 */
     private fun consumePageVideos(wv: BrowserWebView) {
-        if (active !== wv || lastPageVideosWv !== wv || lastPageVideos.isEmpty()) {
-            toast(getString(R.string.toast_no_video))
+        if (active !== wv) return
+        val pageSources = if (lastPageVideosWv === wv) lastPageVideos.flatMap { it.sources } else emptyList()
+        val sniffed = sniffedMedia[wv]?.mapNotNull { item ->
+            val idx = item.indexOf('\n')
+            if (idx <= 0) null else VideoSource(item.substring(idx + 1), item.substring(0, idx))
+        } ?: emptyList()
+        val allSources = (pageSources + sniffed).distinctBy { it.url }
+        if (allSources.isEmpty()) {
+            val pageUrl = wv.tabUrl
+            if (VimeoResolver.isVimeoUrl(pageUrl)) {
+                toast("正在解析 Vimeo 视频地址…")
+                val req = VideoRequest(
+                    url = pageUrl, kind = SourceKind.OTHER,
+                    title = wv.tabTitle.ifEmpty { "video" },
+                    referer = pageUrl, userAgent = BrowserWebView.CHROME_MOBILE_UA
+                )
+                Thread {
+                    val resolved = runCatching { VimeoResolver.resolve(pageUrl, req) }.getOrElse { emptyList() }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (active !== wv) return@runOnUiThread
+                        if (resolved.isEmpty()) {
+                            toast(getString(R.string.toast_no_video))
+                        } else {
+                            val sources = resolved.map { VideoSource(it.url, it.kind) }
+                            if (sources.size > 1) showVideoPicker(sources)
+                            else downloadSource(pickVideoSource(sources))
+                        }
+                    }
+                }.start()
+            } else {
+                toast(getString(R.string.toast_no_video))
+            }
             return
         }
-        val allSources = lastPageVideos.flatMap { it.sources }
-        if (lastPageVideos.size > 1 || allSources.size > 1) showVideoPicker(allSources)
+        if (allSources.size > 1) showVideoPicker(allSources)
         else downloadSource(pickVideoSource(allSources))
     }
 
@@ -528,7 +896,12 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     /** 源类型的中文标注，与 Electron 端视频选择面板的文案保持一致（并且都注明产物是 MP4）。 */
     private fun kindLabel(kind: String): String = when (kind.lowercase()) {
         "hls" -> "HLS 流 → MP4"
+        "dash" -> "DASH 流 → MP4"
         "mp4" -> "MP4 直链"
+        "webm" -> "WebM → MP4"
+        "flv" -> "FLV → MP4"
+        "mkv" -> "MKV → MP4"
+        "audio" -> "音频 → MP4"
         else -> "视频 → MP4"
     }
 
@@ -542,17 +915,88 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
             return
         }
         val wv = active ?: return
-        VideoDownloadManager.enqueue(
-            VideoRequest(
-                url = src.url,
-                kind = SourceKind.classify(src.url),
-                title = wv.tabTitle.ifEmpty { "video" },
-                referer = wv.tabUrl,
-                userAgent = BrowserWebView.CHROME_MOBILE_UA
-            )
+        val req = VideoRequest(
+            url = src.url,
+            kind = SourceKind.classify(src.url),
+            title = wv.tabTitle.ifEmpty { "video" },
+            referer = wv.tabUrl,
+            userAgent = BrowserWebView.CHROME_MOBILE_UA
         )
+        // HLS 主播放列表 / DASH MPD：先探测清晰度变体，大于 1 个时让用户选
+        if (req.kind == SourceKind.HLS) {
+            Thread {
+                val variants = VideoDownloadManager.probeHlsVariants(req)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (variants.size > 1) showHlsVariantPicker(req, variants)
+                    else enqueueVideo(req)
+                }
+            }.start()
+        } else if (req.kind == SourceKind.DASH) {
+            Thread {
+                val variants = VideoDownloadManager.probeDashVariants(req)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (variants.size > 1) showDashVariantPicker(req, variants)
+                    else enqueueVideo(req)
+                }
+            }.start()
+        } else {
+            enqueueVideo(req)
+        }
+    }
+
+    private fun showDashVariantPicker(req: VideoRequest, variants: List<DashRep>) {
+        val labels = mutableListOf("自动（最高码率）")
+        variants.forEach { rep ->
+            val parts = mutableListOf<String>()
+            parts.add(
+                if (rep.width > 0 && rep.height > 0) "${rep.width}×${rep.height}"
+                else rep.id.ifEmpty { "未知分辨率" }
+            )
+            if (rep.bandwidth > 0) {
+                parts.add(String.format(Locale.US, "%.2f Mbps", rep.bandwidth / 1_000_000.0))
+            }
+            if (rep.codecs.isNotEmpty()) parts.add(rep.codecs.take(24))
+            labels.add(parts.joinToString(" · "))
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("选择视频清晰度（DASH → MP4）")
+            .setItems(labels.toTypedArray()) { _, which ->
+                val chosen = if (which == 0) req.copy(dashVideoId = null)
+                else req.copy(dashVideoId = variants[which - 1].id)
+                enqueueVideo(chosen)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun enqueueVideo(req: VideoRequest) {
+        VideoDownloadManager.enqueue(req)
         toast(getString(R.string.toast_video_download_started))
         showDownloadsSheet()
+    }
+
+    private fun showHlsVariantPicker(req: VideoRequest, variants: List<M3u8Variant>) {
+        val labels = mutableListOf<String>()
+        labels.add("自动（最高码率）")
+        variants.forEach { v ->
+            val parts = mutableListOf<String>()
+            parts.add(v.resolution?.takeIf { it.isNotEmpty() } ?: "未知分辨率")
+            if (v.bandwidth > 0) {
+                parts.add(String.format(Locale.US, "%.2f Mbps", v.bandwidth / 1_000_000.0))
+            }
+            labels.add(parts.joinToString(" · "))
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("选择视频清晰度（统一保存为 MP4）")
+            .setItems(labels.toTypedArray()) { _, which ->
+                val chosen = if (which == 0) req.copy(variantUri = null)
+                else req.copy(variantUri = variants[which - 1].uri)
+                enqueueVideo(chosen)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     // ---------------- 分享 ----------------
@@ -604,6 +1048,14 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
                 val rawName = displayNameOf(uri)
                 // 去掉路径分隔符与控制字符，保留中文名和扩展名
                 val name = rawName.replace(Regex("[\\\\/\\x00-\\x1f]"), "_").ifEmpty { "local-file" }
+                val ext = name.substringAfterLast('.', "").lowercase()
+
+                // PDF → 应用内 PDF.js 阅读器（稳定副本按内容哈希命名，供标注/索引/进度复用）
+                if (ext == "pdf") {
+                    openPdfFromUri(uri, name)
+                    return@Thread
+                }
+
                 val stamp = System.currentTimeMillis()
                 val kind = LocalFileKind.of(name)
                 val subDir = if (kind == LocalFileKind.TAB) "localfile" else "shared"
@@ -613,7 +1065,16 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
                 val input = contentResolver.openInputStream(uri) ?: error("无法读取所选文件")
                 input.use { src -> FileOutputStream(file).use { dst -> src.copyTo(dst) } }
 
-                if (kind == LocalFileKind.TAB) {
+                if (DocConverter.isConvertible(name)) {
+                    // EPUB / DOCX / XLSX / PPTX / RTF / CSV / MOBI → 内置转换器渲染为 HTML
+                    val result = DocConverter.convert(file, name)
+                    val html = DocConverter.wrapHtml(result.title, result.bodyHtml)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            createTab(file.absolutePath, localFile = true, convertedHtml = html)
+                        }
+                    }
+                } else if (kind == LocalFileKind.TAB) {
                     // Markdown 等内容转换格式：读文本 → 转 HTML → 标签内渲染。
                     // 其余类型仍直接 file:// 交给 WebView 原生渲染。
                     if (MarkdownConverter.isConvertible(name)) {
@@ -652,6 +1113,43 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         }.start()
     }
 
+    /** 把 PDF 复制到 filesDir/pdfs/<sha256>.pdf 并打开应用内阅读器。 */
+    private fun openPdfFromUri(uri: Uri, name: String) {
+        val dir = File(filesDir, "pdfs").apply { mkdirs() }
+        val tmp = File(dir, "incoming-${System.currentTimeMillis()}.tmp")
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val input = contentResolver.openInputStream(uri) ?: error("无法读取所选文件")
+        input.use { ins ->
+            tmp.outputStream().use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    md.update(buf, 0, n)
+                    out.write(buf, 0, n)
+                }
+            }
+        }
+        val docId = md.digest().joinToString("") { "%02x".format(it) }.take(32)
+        val dest = File(dir, "$docId.pdf")
+        if (dest.exists()) {
+            tmp.delete()
+        } else if (!tmp.renameTo(dest)) {
+            tmp.copyTo(dest, overwrite = true)
+            tmp.delete()
+        }
+        val title = name.substringBeforeLast('.').ifEmpty { "PDF" }
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                startActivity(Intent(this, PdfActivity::class.java).apply {
+                    putExtra(PdfActivity.EXTRA_DOC_ID, docId)
+                    putExtra(PdfActivity.EXTRA_FILE_PATH, dest.absolutePath)
+                    putExtra(PdfActivity.EXTRA_TITLE, title)
+                })
+            }
+        }
+    }
+
     // ---------------- 下载面板 ----------------
     private var downloadsSheet: DownloadsSheet? = null
 
@@ -676,6 +1174,8 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     }
 
     override fun onPause() {
+        flushReadingTime()
+        readingHandler.removeCallbacks(readingTickRunnable)
         saveSession()
         super.onPause()
     }
@@ -684,6 +1184,11 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         // 停掉下载面板的轮询（自排期闭包持有视图与 Activity 的引用）
         downloadsSheet?.dismiss()
         downloadsSheet = null
+        readingHandler.removeCallbacksAndMessages(null)
+        selectionHandler.removeCallbacksAndMessages(null)
+        if (AgentHostHolder.host === this) AgentHostHolder.host = null
+        runCatching { tts?.shutdown() }
+        tts = null
         // 释放所有 WebView，避免 Activity 销毁后 WebView 仍在后台持有资源
         if (::webContainer.isInitialized) {
             tabs.forEach {
@@ -751,14 +1256,17 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
     }
 
     override fun onPageStarted(webView: BrowserWebView, url: String) {
-        // 导航即失效：旧页面的视频列表清掉，避免新页面报告没及时回来时
-        // 「下载视频」点到上一个页面的视频
+        // 导航即失效：旧页面的视频列表与嗅探结果清掉，避免新页面点「下载视频」点到上一页的
         clearPageVideos(webView)
+        sniffedMedia.remove(webView)
         if (webView === active) {
             urlInput.setText(url)
             progress.visibility = View.VISIBLE
             progress.progress = 0
             btnReload.text = "✕"
+            selectionHandler.removeCallbacks(hideSelectionRunnable)
+            selectionBar.visibility = View.GONE
+            lastSelectionText = ""
         }
     }
 
@@ -771,6 +1279,15 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         if (url.isNotEmpty()) history.add(url, webView.tabTitle)
         updateBookmarkStar(webView.tabUrl)
         renderTabStrip()
+        // 阅读进度恢复：按上次记录的滚动比例回到原位置（等页面布局稳定后执行）
+        val prog = reading.get(url)
+        if (prog != null && prog.ratio > 0.005f) {
+            webView.postDelayed({
+                if (active === webView && webView.tabUrl == url) {
+                    webView.scrollToRatio(prog.ratio)
+                }
+            }, 350)
+        }
     }
 
     override fun onProgressChanged(webView: BrowserWebView, newProgress: Int) {
@@ -791,12 +1308,90 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
         // 收藏夹栏/标签条暂用文字，favicon 已在内存中由 webView 持有
     }
 
+    override fun onSelectionReported(text: String, webView: BrowserWebView) {
+        if (webView !== active) return
+        showSelectionBar(text)
+    }
+
+    override fun onScrollReported(
+        y: Float, scrollHeight: Float, viewportHeight: Float, webView: BrowserWebView
+    ) {
+        if (webView !== active) return
+        val span = scrollHeight - viewportHeight
+        if (span <= 4f) return
+        val ratio = (y / span).coerceIn(0f, 1f)
+        reading.updatePosition(webView.tabUrl, webView.tabTitle, ratio)
+    }
+
+    override fun onLookupWord(word: String, webView: BrowserWebView) {
+        if (webView !== active) return
+        lookupAndShowDictionary(word)
+    }
+
+    override fun onSniffedMedia(url: String, kind: String, webView: BrowserWebView) {
+        val scheme = runCatching { Uri.parse(url).scheme?.lowercase() }.getOrNull()
+        if (scheme != "http" && scheme != "https") return
+        val set = sniffedMedia.getOrPut(webView) {
+            java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
+        }
+        if (set.size < 120) set.add("$kind\n$url")
+    }
+
     override fun onDownloadRequested(
         url: String, userAgent: String, contentDisposition: String, mimeType: String, contentLength: Long
     ) {
+        val name = URLUtil.guessFileName(url, contentDisposition, mimeType).ifEmpty { "download" }
+        val mime = mimeType.ifEmpty { "application/octet-stream" }
+        // ① 下载前询问保存位置 → 系统创建文档选择器
+        if (settings.askWhereToSave) {
+            pendingDownloadAsk = DownloadAsk(url, userAgent, mime, name)
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = mime
+                putExtra(Intent.EXTRA_TITLE, AppDownloadManager.safeName(name))
+            }
+            try {
+                createDocLauncher.launch(intent)
+            } catch (e: Exception) {
+                pendingDownloadAsk = null
+                AppDownloadManager.enqueue(this, url, userAgent, contentDisposition, mimeType)
+                toast(getString(R.string.toast_download_started))
+                showDownloadsSheet()
+            }
+            return
+        }
+        // ② 设置里指定了下载目录 → 在 SAF 树里创建文档并用自研下载写入
+        val tree = settings.downloadDir
+        if (tree.isNotEmpty()) {
+            Thread {
+                val dest = runCatching { createDocumentInTree(Uri.parse(tree), mime, name) }.getOrNull()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (dest != null) {
+                        AppDownloadManager.enqueueToUri(this, url, userAgent, mime, name, dest)
+                    } else {
+                        // SAF 目录失效（用户删了目录/权限丢失）→ 回退系统下载
+                        AppDownloadManager.enqueue(this, url, userAgent, contentDisposition, mimeType)
+                    }
+                    toast(getString(R.string.toast_download_started))
+                    showDownloadsSheet()
+                }
+            }.start()
+            return
+        }
+        // ③ 默认：系统 DownloadManager
         AppDownloadManager.enqueue(this, url, userAgent, contentDisposition, mimeType)
         toast(getString(R.string.toast_download_started))
         showDownloadsSheet()
+    }
+
+    private fun createDocumentInTree(treeUri: Uri, mime: String, name: String): Uri? {
+        val parentId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parentDoc = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId)
+        return DocumentsContract.createDocument(
+            contentResolver, parentDoc, mime.ifEmpty { "application/octet-stream" },
+            AppDownloadManager.safeName(name)
+        )
     }
 
     override fun onExternalScheme(url: String) {
@@ -876,8 +1471,129 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host {
                         startActivity(Intent.createChooser(intent, "分享链接")); true
                     }
                 }
+            } else {
+                // 页面菜单（非链接长按）：图片保存 + 刷新/查找/保存/分享
+                if (result != null && result.type == WebView.HitTestResult.IMAGE_TYPE) {
+                    val img = result.extra
+                    if (!img.isNullOrEmpty()) {
+                        menu?.setHeaderTitle(img)
+                        menu?.add("保存图片")?.setOnMenuItemClickListener {
+                            onDownloadRequested(img, BrowserWebView.CHROME_MOBILE_UA, "", "", -1)
+                            true
+                        }
+                    }
+                }
+                menu?.add("刷新页面")?.setOnMenuItemClickListener {
+                    (v as? BrowserWebView)?.reload(); true
+                }
+                menu?.add("在页面中查找")?.setOnMenuItemClickListener {
+                    openFindBar(); true
+                }
+                menu?.add("保存页面")?.setOnMenuItemClickListener {
+                    saveCurrentPage(); true
+                }
+                menu?.add("分享当前页")?.setOnMenuItemClickListener {
+                    shareCurrent(); true
+                }
             }
         }
+    }
+
+    // ---------------- AgentHost（智能体页面工具） ----------------
+    override fun listTabs(): List<AgentTab> =
+        tabs.mapIndexed { i, w -> AgentTab(i, w.tabTitle, w.tabUrl, w === active) }
+
+    override fun activeTabUrl(): String? = active?.tabUrl
+
+    override fun openTab(url: String): Boolean {
+        if (!Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(url)) return false
+        runOnUiThread { if (!isFinishing && !isDestroyed) createTab(url) }
+        return true
+    }
+
+    private fun decodeJsString(raw: String?): String {
+        if (raw == null) return ""
+        return runCatching { JSONTokener(raw).nextValue() as? String ?: "" }.getOrDefault("")
+    }
+
+    /** 在后台线程调用：把 JS 放到 WebView 主线程执行并同步等待结果。 */
+    private fun evalOnWebView(wv: BrowserWebView, js: String, timeoutSec: Long = 8): String? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
+        val latch = CountDownLatch(1)
+        var raw: String? = null
+        runOnUiThread {
+            try {
+                wv.evaluateJavascript(js) { r ->
+                    raw = r
+                    latch.countDown()
+                }
+            } catch (_: Exception) {
+                latch.countDown()
+            }
+        }
+        latch.await(timeoutSec, TimeUnit.SECONDS)
+        return decodeJsString(raw)
+    }
+
+    override fun readTab(index: Int?, maxChars: Int): String? {
+        val wv = if (index == null) active else tabs.getOrNull(index)
+        if (wv == null) return null
+        val js = "(function(){try{var t=document.body?document.body.innerText:'';" +
+            "t=String(t||'').replace(/\\s+/g,' ').trim();" +
+            "return JSON.stringify({url:location.href,title:document.title,text:t.slice(0,${maxChars.coerceIn(200, 30000)})});" +
+            "}catch(e){return JSON.stringify({error:String(e)});}})()"
+        val inner = evalOnWebView(wv, js) ?: return null
+        val o = runCatching { JSONObject(inner) }.getOrNull() ?: return inner
+        if (o.has("error")) return null
+        val text = o.optString("text")
+        return "标题：${o.optString("title")}\nURL：${o.optString("url")}\n\n$text"
+    }
+
+    override fun domSnapshot(index: Int?, selector: String?): String? {
+        val wv = if (index == null) active else tabs.getOrNull(index)
+        if (wv == null) return null
+        val selJs = if (selector.isNullOrEmpty()) "null" else JSONObject.quote(selector)
+        val js = "(function(){try{var sel=$selJs;var el=sel?document.querySelector(sel):(document.body||document.documentElement);" +
+            "if(!el)return JSON.stringify({error:'not found'});" +
+            "var h=String(el.outerHTML||el.innerText||'').slice(0,12000);" +
+            "return JSON.stringify({url:location.href,title:document.title,html:h});" +
+            "}catch(e){return JSON.stringify({error:String(e)});}})()"
+        val inner = evalOnWebView(wv, js) ?: return null
+        val o = runCatching { JSONObject(inner) }.getOrNull() ?: return inner
+        if (o.has("error")) return "DOM 快照失败：${o.optString("error")}"
+        return "URL：${o.optString("url")}\n标题：${o.optString("title")}\n\n${o.optString("html")}"
+    }
+
+    override fun screenshotTab(context: android.content.Context, index: Int?): String? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
+        val wv = if (index == null) active else tabs.getOrNull(index)
+        if (wv == null) return null
+        val latch = CountDownLatch(1)
+        var path: String? = null
+        runOnUiThread {
+            try {
+                val w = wv.width
+                val h = wv.height
+                if (w > 0 && h > 0) {
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val canvas = android.graphics.Canvas(bmp)
+                    wv.draw(canvas)
+                    val f = File(
+                        AgentTools.artifactsDir(context),
+                        "screenshot-${System.currentTimeMillis()}.png"
+                    )
+                    f.outputStream().use { out ->
+                        bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+                    }
+                    path = f.absolutePath
+                }
+            } catch (_: Exception) {
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(8, TimeUnit.SECONDS)
+        return path
     }
 
     private fun copyText(text: String) {

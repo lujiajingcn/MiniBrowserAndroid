@@ -53,6 +53,19 @@
             <androidx.appcompat.widget.SwitchCompat android:id="@+id/setAskSave" android:layout_width="wrap_content" android:layout_height="wrap_content" />
         </LinearLayout>
 
+        <LinearLayout style="@style/SettingRow">
+            <TextView style="@style/SettingLabel" android:text="@string/setting_proxy" />
+            <EditText
+                android:id="@+id/setProxy"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="host:port（留空直连）"
+                android:inputType="textUri"
+                android:textSize="14sp"
+                android:background="@android:color/transparent" />
+        </LinearLayout>
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -62,6 +75,15 @@
             <Button android:id="@+id/setClearHistory" style="@style/ToolbarButton" android:text="@string/setting_clear_history" />
             <Button android:id="@+id/setClearBookmarks" style="@style/ToolbarButton" android:text="@string/setting_clear_bookmarks" />
             <Button android:id="@+id/setClearAll" style="@style/ToolbarButton" android:text="@string/setting_clear_all" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:paddingTop="4dp"
+            android:paddingBottom="8dp">
+            <Button android:id="@+id/setClearSiteData" style="@style/ToolbarButton" android:text="@string/setting_clear_site_data" />
         </LinearLayout>
 
         <LinearLayout

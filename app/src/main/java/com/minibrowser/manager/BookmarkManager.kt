@@ -176,6 +176,24 @@ class BookmarkManager private constructor(context: Context) {
         save()
     }
 
+    /** 重命名书签（对应桌面端书签弹出层的行内编辑）。 */
+    fun renameBookmark(bookmark: Bookmark, title: String) {
+        bookmark.title = title.ifEmpty { bookmark.url }
+        save()
+    }
+
+    /** 编辑书签的标题与地址；新地址与其它书签重复时返回 false。 */
+    fun updateBookmark(bookmark: Bookmark, title: String, url: String): Boolean {
+        val newUrl = url.trim()
+        if (newUrl.isEmpty()) return false
+        val existing = findBookmarkByUrl(newUrl)
+        if (existing != null && existing !== bookmark) return false
+        bookmark.title = title.trim().ifEmpty { newUrl }
+        bookmark.url = newUrl
+        save()
+        return true
+    }
+
     fun deleteFolder(folder: Folder): Boolean {
         val parent = findParentFolder(root, folder) ?: return false
         parent.children.remove(folder)

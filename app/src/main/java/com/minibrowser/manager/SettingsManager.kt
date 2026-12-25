@@ -41,6 +41,26 @@ class SettingsManager private constructor(context: Context) {
         get() = prefs.getBoolean(KEY_ASK_SAVE, false)
         set(value) = prefs.edit().putBoolean(KEY_ASK_SAVE, value).apply()
 
+    /** 去粗体（全局开关，对应桌面端 debold）。 */
+    var debold: Boolean
+        get() = prefs.getBoolean(KEY_DEBOLD, false)
+        set(value) = prefs.edit().putBoolean(KEY_DEBOLD, value).apply()
+
+    /** 黑白模式（全局开关，对应桌面端 grayscale）。 */
+    var grayscale: Boolean
+        get() = prefs.getBoolean(KEY_GRAYSCALE, false)
+        set(value) = prefs.edit().putBoolean(KEY_GRAYSCALE, value).apply()
+
+    /** 点读模式（全局开关，对应桌面端 point-read）。 */
+    var pointRead: Boolean
+        get() = prefs.getBoolean(KEY_POINT_READ, false)
+        set(value) = prefs.edit().putBoolean(KEY_POINT_READ, value).apply()
+
+    /** HTTP 代理（host:port，空 = 直连）。 */
+    var proxy: String
+        get() = prefs.getString(KEY_PROXY, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_PROXY, value.trim()).apply()
+
     /** 站点域名 -> 文本缩放百分比（按站点记忆缩放，对应 Electron 的 zoomLevels）。 */
     private var zoomLevels: MutableMap<String, Int> = run {
         val raw = prefs.getString(KEY_ZOOM, null)
@@ -106,6 +126,10 @@ class SettingsManager private constructor(context: Context) {
         private const val KEY_DL_DIR = "downloadDir"
         private const val KEY_ASK_SAVE = "askWhereToSave"
         private const val KEY_ZOOM = "zoomLevels"
+        private const val KEY_DEBOLD = "debold"
+        private const val KEY_GRAYSCALE = "grayscale"
+        private const val KEY_POINT_READ = "pointRead"
+        private const val KEY_PROXY = "proxy"
         private const val KEY_BOOKMARKS = "mb_bookmarks"
         private const val KEY_TABS = "mb_tabs"
 

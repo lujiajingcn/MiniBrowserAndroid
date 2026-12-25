@@ -19,8 +19,8 @@ data class Folder(
 
 data class Bookmark(
     override val id: String,
-    override val title: String,
-    val url: String
+    override var title: String,
+    var url: String
 ) : BmNode
 
 /** 根收藏夹（始终是一个 Folder）。 */

@@ -1,6 +1,8 @@
 package com.minibrowser
 
 import android.app.Application
+import android.content.pm.ApplicationInfo
+import android.webkit.WebView
 import com.minibrowser.manager.SettingsManager
 import com.minibrowser.manager.WebdavSyncManager
 import androidx.appcompat.app.AppCompatDelegate
@@ -14,6 +16,12 @@ class MiniBrowserApp : Application() {
     override fun onCreate() {
         super.onCreate()
         applyTheme()
+        // 远程调试：debuggable 包开启 WebView 远程调试（chrome://inspect 可看页面 DOM/网络/控制台），
+        // 对应桌面版的开发者工具。release 包保持关闭，避免暴露页面内容。
+        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            runCatching { WebView.setWebContentsDebuggingEnabled(true) }
+        }
+        runCatching { com.minibrowser.manager.ProxyConfig.refresh(this) }
         // 初始化书签云同步实例（BookmarkManager.save() 通过它去抖触发同步），启动后延迟同步一次
         WebdavSyncManager.getInstance(this).scheduleSync(2500L)
     }

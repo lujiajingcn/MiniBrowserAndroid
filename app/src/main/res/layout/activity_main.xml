@@ -78,12 +78,37 @@
         android:max="100"
         android:visibility="gone" />
 
-    <!-- WebView 容器 -->
+    <!-- WebView 容器（外层包一层，用于在页面顶部悬浮划词操作条） -->
     <FrameLayout
-        android:id="@+id/webContainer"
+        android:id="@+id/webWrap"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1" />
+        android:layout_weight="1">
+
+        <FrameLayout
+            android:id="@+id/webContainer"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <!-- 选中文字后的浮动操作条：查词 / 收藏 -->
+        <LinearLayout
+            android:id="@+id/selectionBar"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|center_horizontal"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:padding="2dp"
+            android:elevation="6dp"
+            android:background="?attr/colorSurface"
+            android:visibility="gone">
+
+            <Button android:id="@+id/btnSelDict" style="@style/ToolbarButton" android:text="@string/selection_dict" android:textSize="13sp" />
+            <Button android:id="@+id/btnSelClip" style="@style/ToolbarButton" android:text="@string/selection_clip" android:textSize="13sp" />
+            <Button android:id="@+id/btnSelClose" style="@style/ToolbarButton" android:text="✕" />
+        </LinearLayout>
+    </FrameLayout>
 
     <!-- 页面内查找条 -->
     <LinearLayout

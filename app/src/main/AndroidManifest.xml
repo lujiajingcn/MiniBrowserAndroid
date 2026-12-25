@@ -61,6 +61,33 @@
             android:exported="false"
             android:label="@string/title_settings" />
 
+        <activity
+            android:name=".ui.TextClipsActivity"
+            android:exported="false"
+            android:label="@string/title_text_clips" />
+
+        <activity
+            android:name=".ui.SavedPagesActivity"
+            android:exported="false"
+            android:label="@string/title_saved_pages" />
+
+        <activity
+            android:name=".ui.PdfActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|keyboard"
+            android:label="@string/title_pdf" />
+
+        <activity
+            android:name=".ui.AgentActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:label="@string/title_agent" />
+
+        <activity
+            android:name=".ui.AgentSettingsActivity"
+            android:exported="false"
+            android:label="@string/title_agent_settings" />
+
         <!-- 用于打开已下载文件（下载目录受 scoped storage 限制） -->
         <provider
             android:name="androidx.core.content.FileProvider"
