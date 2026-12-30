@@ -93,9 +93,223 @@ object VideoDetector {
     for(var i=0;i<nodes.length;i++){ if(!videoRegistry.has(nodes[i])) videoRegistry.add(nodes[i]); }
   }
   // force=true 用于工具栏主动触发；周期扫描则做去重，避免每几秒就往原生侧推一次相同结果
+  // ---------- 智能标题：从视频元素周围的文字提炼下载文件名 ----------
+  // 背景：文件名原先取页面标题，而很多站点的页面标题就是网站名（甚至干脆没有），
+  // 于是同一站点下的所有视频都存成同一个名字。这里改为采集视频元素周边的文字，
+  // 由 pickTitle 统一清洗与择优（与桌面版 webview-preload.js 同一套思路）。
+  var TITLE_SCORE = { elementAttr:100, heading:90, headingAfter:42, metaOg:78, containerAttr:70, classTitle:65, docTitle:30, host:5 };
+  var TITLE_BLOCK_WORDS = ['首页','登录','注册','登入','退出','搜索','更多','视频','下载','上传','播放','暂停','全屏','弹幕','评论','点赞','投币','收藏','分享','举报','home','login','sign in','sign up','register','logout','search','more','video','download','upload','play','pause','fullscreen','comments'];
+  var TITLE_TEXT_MAX = 160;
+  var TITLE_MAX_LEN = 120;
+
+  function normTitle(raw){
+    if(raw===null||raw===undefined) return '';
+    var s=String(raw);
+    s=s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u2028\u2029\ufeff]/g,'');
+    s=s.replace(/\u3000/g,' ').replace(/\s+/g,' ').trim();
+    if(!s) return '';
+    var nd=s.replace(/\s*\d{1,2}:\d{2}(?::\d{2})?$/,'').trim();
+    if(nd.length>=2) s=nd;
+    return s;
+  }
+  function siteKeys(name){
+    var keys=[]; var n=normTitle(name).toLowerCase();
+    if(!n) return keys;
+    keys.push(n);
+    var nw=n.replace(/^www\d?\./,'');
+    if(nw && nw!==n) keys.push(nw);
+    var bare=nw.replace(/\.[a-z]{2,}(?:\.[a-z]{2,})?$/,'');
+    if(bare && bare!==nw && bare.length>=3) keys.push(bare);
+    return keys;
+  }
+  function siteKeyFromHost(host){
+    if(!host) return '';
+    var h=String(host).toLowerCase().trim().split('/')[0].split(':')[0].split('?')[0].split('#')[0].replace(/^www\d?\./,'');
+    var parts=h.split('.').filter(Boolean);
+    if(!parts.length) return '';
+    if(parts.length<=2) return parts[0];
+    var last2=parts.slice(-2).join('.');
+    if(/^(co|com|net|org|gov|edu|ac|ltd|group)\.[a-z]{2,}$/.test(last2)) return parts.slice(-3).join('.');
+    return last2;
+  }
+  function isSiteOnly(text,names){
+    var t=normTitle(text).toLowerCase();
+    if(!t) return true;
+    for(var i=0;i<names.length;i++){
+      var ks=siteKeys(names[i]);
+      for(var j=0;j<ks.length;j++) if(t===ks[j]) return true;
+    }
+    return false;
+  }
+  function stripSiteSuffix(text,names){
+    var s=normTitle(text); if(!s) return '';
+    // '_'（无空格）也要认：B 站的 og:title 是「标题_哔哩哔哩_bilibili」这种写法。
+  // 只剥离**已知**站点名，所以不会误伤正常的「Foo_bar」式标题。
+  var seps=[' - ',' | ',' – ',' — ',' _ ','_',' · ','－'];
+    for(var i=0;i<names.length;i++){
+      var ks=siteKeys(names[i]);
+      for(var j=0;j<ks.length;j++){
+        var k=ks[j]; if(!k||k.length<2) continue;
+        for(var m=0;m<seps.length;m++){
+          var suf=seps[m]+k, lower=s.toLowerCase();
+          if(s.length>suf.length && lower.slice(-suf.length)===suf.toLowerCase()) s=s.slice(0,s.length-suf.length).trim();
+        }
+      }
+    }
+    return s;
+  }
+  function isBlockWord(text){
+    var t=normTitle(text).toLowerCase();
+    if(!t) return true;
+    for(var i=0;i<TITLE_BLOCK_WORDS.length;i++) if(t===TITLE_BLOCK_WORDS[i]) return true;
+    return false;
+  }
+  function pickTitle(cands,host,siteNames,fallback){
+    var names=[];
+    if(host) names.push(String(host));
+    if(host) names.push(String(host).replace(/^www\d?\./i,''));
+    var sk=siteKeyFromHost(host||''); if(sk) names.push(sk);
+    if(siteNames) siteNames.forEach(function(n){ if(n) names.push(String(n)); });
+    var best=null;
+    for(var i=0;i<cands.length;i++){
+      var c=cands[i]; if(!c) continue;
+      var t=normTitle(c.text);
+      if(!t||t.length>TITLE_TEXT_MAX) continue;
+      t=stripSiteSuffix(t,names);
+      if(!t) continue;
+      if(isSiteOnly(t,names)) continue;
+      if(isBlockWord(t)) continue;
+      var sc=typeof c.score==='number'?c.score:0;
+      var src=c.source||'';
+      if(!best||sc>best.score) best={text:t,source:src,score:sc};
+    }
+    if(best){
+      // 页面级标题常常就是「周边标题 + 站点后缀」（og:title = "标题 - 站点名"），
+      // 这种情况下要的是更具体的那个。判据取「页面标题以周边标题开头」。
+      if(best.source==='metaOg'||best.source==='docTitle'){
+        for(var i=0;i<cands.length;i++){
+          var hc=cands[i];
+          if(!hc||hc.source!=='heading') continue;
+          var ht=normTitle(hc.text);
+          if(ht.length<2) continue;
+          var trimmed=best.text.toLowerCase().replace(/^[\s\-_|–—·・]+/,'');
+          if(trimmed.indexOf(ht.toLowerCase())===0){ best={text:ht,source:'heading',score:best.score}; break; }
+        }
+      }
+      return best.text.slice(0,TITLE_MAX_LEN);
+    }
+    var fb=normTitle(fallback||'');
+    if(fb){ var ft=stripSiteSuffix(fb,names); if(ft && !isSiteOnly(ft,names) && !isBlockWord(ft)) return ft.slice(0,TITLE_MAX_LEN); }
+    var hn=normTitle(host||'');
+    return hn?hn.slice(0,TITLE_MAX_LEN):'';
+  }
+  function attrText(el,name){ try{ return el?normTitle(el.getAttribute(name)||''):''; }catch(e){ return ''; } }
+  function cleanText(el,max){
+    if(!el) return '';
+    var node=el, t='';
+    try{
+      node=el.cloneNode(true);
+      var junk=node.querySelectorAll('time, [class*="time" i], [class*="duration" i], [class*="badge" i]');
+      for(var i=0;i<junk.length;i++){ var j=junk[i]; if(j&&j.parentNode) j.parentNode.removeChild(j); }
+    }catch(e){ node=el; }
+    try{ t=node.textContent||''; }catch(e){ t=''; }
+    return normTitle(t).slice(0,max||120);
+  }
+  function inChrome(el){
+    var n=el,d=0;
+    while(n&&n.nodeType===1&&d<12){
+      var tg=n.tagName;
+      if(tg==='NAV'||tg==='HEADER'||tg==='FOOTER'||tg==='ASIDE') return true;
+      n=n.parentElement; d++;
+    }
+    return false;
+  }
+  // 返回 { el, relation }：relation='before'（视频之前）/ 'after'（视频之后）。
+  // 「之后」的标题多半属于别的区块（真实站点实测：Wikimedia 文件页播放器下方的
+  // <h2>Captions</h2> 是字幕区标题，不是视频名），要区分开、权重压低。
+  function nearestHeading(container,videoEl){
+    if(!container||!videoEl) return null;
+    var heads=null;
+    try{ heads=container.querySelectorAll('h1,h2,h3,h4,h5,h6'); }catch(e){ return null; }
+    if(!heads||!heads.length) return null;
+    var before=null, after=null;
+    for(var i=0;i<heads.length;i++){
+      var h=heads[i]; if(!h||h.nodeType!==1) continue;
+      var pos=0; try{ pos=h.compareDocumentPosition(videoEl); }catch(e){ pos=0; }
+      // 4 = DOCUMENT_POSITION_FOLLOWING（video 在 h 之后）；2 = PRECEDING
+      if(pos&4) before=h; else if(pos&2 && !after) after=h;
+    }
+    if(before) return {el:before,relation:'before'};
+    if(after) return {el:after,relation:'after'};
+    return null;
+  }
+  function classTitleText(container,videoEl){
+    var nodes=null;
+    try{ nodes=container.querySelectorAll('[class*="title"], [class*="Title"], [class*="name"], [class*="Name"], [class*="heading"], [class*="subject"]'); }catch(e){ return ''; }
+    if(!nodes||!nodes.length) return '';
+    for(var i=0;i<nodes.length;i++){
+      var n=nodes[i]; if(!n||n.nodeType!==1) continue;
+      try{ if(videoEl&&n.contains(videoEl)) continue; }catch(e){}
+      var inner=null;
+      try{ inner=n.querySelector('[class*="title"], [class*="Title"], [class*="name"], [class*="Name"]'); }catch(e){ inner=null; }
+      if(inner) continue;
+      var t=cleanText(n,100);
+      if(t&&t.length>=2) return t;
+    }
+    return '';
+  }
+  function metaContent(doc,names){
+    if(!doc) return '';
+    for(var i=0;i<names.length;i++){
+      var el=null;
+      try{ el=doc.querySelector('meta[property="'+names[i]+'"], meta[name="'+names[i]+'"]'); }catch(e){ el=null; }
+      if(!el) continue;
+      var c=normTitle(el.getAttribute('content')||'');
+      if(c) return c;
+    }
+    return '';
+  }
+  function smartTitle(v){
+    if(!v||v.nodeType!==1) return '';
+    var doc=v.ownerDocument; if(!doc) return '';
+    var host=(location.host||'');
+    var cands=[];
+    var own=['title','data-title','data-video-title','data-name','aria-label'];
+    for(var i=0;i<own.length;i++){ var t=attrText(v,own[i]); if(t) cands.push({text:t,score:TITLE_SCORE.elementAttr}); }
+    var node=v.parentElement, depth=1;
+    // 深度上限 12：真实站点里 <h1> 往往在好几层之外
+    // （Wikimedia 文件页：video → span → div#file → div#mw-content-text →
+    //   div#bodyContent → div#content 才够到 h1），8 层不够。
+    while(node&&depth<=12){
+      if(node.tagName==='HTML') break;
+      if(!inChrome(node)){
+        var ca=attrText(node,'title')||attrText(node,'aria-label');
+        if(ca) cands.push({text:ca,score:TITLE_SCORE.containerAttr-depth*2});
+        var h=nearestHeading(node,v);
+        if(h){
+          var ht=cleanText(h.el,120);
+          if(ht){
+            var base=h.relation==='before'?TITLE_SCORE.heading:TITLE_SCORE.headingAfter;
+            cands.push({text:ht,source:'heading',score:base-depth*(h.relation==='before'?3:2)});
+          }
+        }
+        if(depth<=3){ var ct=classTitleText(node,v); if(ct) cands.push({text:ct,score:TITLE_SCORE.classTitle-depth*2}); }
+      }
+      node=node.parentElement; depth++;
+    }
+    var meta=metaContent(doc,['og:title','twitter:title','title']);
+    if(meta) cands.push({text:meta,score:TITLE_SCORE.metaOg});
+    var dt=normTitle(doc.title||'');
+    if(dt) cands.push({text:dt,score:TITLE_SCORE.docTitle});
+    if(host) cands.push({text:host,score:TITLE_SCORE.host});
+    var siteName=metaContent(doc,['og:site_name']).slice(0,40);
+    var out=pickTitle(cands,host,[siteName],doc.title||'');
+    return out||'video';
+  }
+
   function reportVideos(force){
     scanM3u8(); var list=[];
-    videoRegistry.forEach(function(v){ var s=collectSources(v); if(s.length) list.push({sources:s, title:document.title||location.host||'video'}); });
+    videoRegistry.forEach(function(v){ var s=collectSources(v); if(s.length) list.push({sources:s, title:smartTitle(v)}); });
     var json=JSON.stringify(list);
     if(!force && json===lastReport) return;
     lastReport=json;

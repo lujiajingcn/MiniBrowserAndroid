@@ -134,6 +134,14 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host, AgentHost {
      */
     private var lastPageVideosWv: BrowserWebView? = null
 
+    /**
+     * 视频源地址 → 智能标题的映射（标题取自视频元素周围的文字）。
+     * 与 Electron 版 renderer.js 同一思路：按 URL 精确对应，
+     * 免得一个页面上多个视频共用同一个名字。
+     */
+    private var lastPageVideoTitles: Map<String, String> = emptyMap()
+    private var lastPageVideoTitlesWv: BrowserWebView? = null
+
     /** 待消费的「下载视频」请求：页面报告回来即刻消费，不必等满兜底延时。 */
     private var pendingVideoConsumer: (() -> Unit)? = null
 
@@ -850,7 +858,7 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host, AgentHost {
                 toast("正在解析 Vimeo 视频地址…")
                 val req = VideoRequest(
                     url = pageUrl, kind = SourceKind.OTHER,
-                    title = wv.tabTitle.ifEmpty { "video" },
+                    title = pageVideoTitle(wv),
                     referer = pageUrl, userAgent = BrowserWebView.CHROME_MOBILE_UA
                 )
                 Thread {
@@ -882,6 +890,33 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host, AgentHost {
             lastPageVideos = emptyList()
             lastPageVideosWv = null
         }
+        if (lastPageVideoTitlesWv === wv) {
+            lastPageVideoTitles = emptyMap()
+            lastPageVideoTitlesWv = null
+        }
+    }
+
+    /**
+     * 下载文件名用的标题：优先取「视频元素周围的文字」（按源地址精确对应），
+     * 退回页面级标题。
+     * 原先一律用 tabTitle（页面标题），而很多站点的页面标题就是网站名，
+     * 于是同一站点下的所有视频都存成同一个名字（文件名看不出是哪个视频）。
+     */
+    private fun videoTitleFor(wv: BrowserWebView, url: String): String {
+        if (lastPageVideoTitlesWv === wv) {
+            val t = lastPageVideoTitles[url]
+            if (!t.isNullOrBlank()) return t
+        }
+        return pageVideoTitle(wv)
+    }
+
+    /** 页面级标题（没有具体视频对应时用）：取页面里第一个视频的智能标题。 */
+    private fun pageVideoTitle(wv: BrowserWebView): String {
+        if (lastPageVideosWv === wv) {
+            val t = lastPageVideos.firstOrNull()?.title
+            if (!t.isNullOrBlank()) return t
+        }
+        return wv.tabTitle.ifEmpty { "video" }
     }
 
     private fun showVideoPicker(sources: List<VideoSource>) {
@@ -918,7 +953,7 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host, AgentHost {
         val req = VideoRequest(
             url = src.url,
             kind = SourceKind.classify(src.url),
-            title = wv.tabTitle.ifEmpty { "video" },
+            title = videoTitleFor(wv, src.url),
             referer = wv.tabUrl,
             userAgent = BrowserWebView.CHROME_MOBILE_UA
         )
@@ -1249,6 +1284,8 @@ class MainActivity : AppCompatActivity(), BrowserWebView.Host, AgentHost {
             }
             lastPageVideos = list
             lastPageVideosWv = webView
+            lastPageVideoTitles = list.flatMap { e -> e.sources.map { it.url to e.title } }.toMap()
+            lastPageVideoTitlesWv = webView
         }
         // 有待消费的「下载视频」请求时立刻消费，不再让用户干等 500ms 兜底延时
         pendingVideoConsumer?.invoke()
