@@ -97,8 +97,13 @@ object VideoDetector {
   // 背景：文件名原先取页面标题，而很多站点的页面标题就是网站名（甚至干脆没有），
   // 于是同一站点下的所有视频都存成同一个名字。这里改为采集视频元素周边的文字，
   // 由 pickTitle 统一清洗与择优（与桌面版 webview-preload.js 同一套思路）。
-  var TITLE_SCORE = { elementAttr:100, heading:90, headingAfter:42, metaOg:78, containerAttr:70, classTitle:65, docTitle:30, host:5 };
-  var TITLE_BLOCK_WORDS = ['首页','登录','注册','登入','退出','搜索','更多','视频','下载','上传','播放','暂停','全屏','弹幕','评论','点赞','投币','收藏','分享','举报','home','login','sign in','sign up','register','logout','search','more','video','download','upload','play','pause','fullscreen','comments'];
+  var TITLE_SCORE = { elementAttr:100, heading:90, headingAfter:42, metaOg:78, desc:58, headingByline:45, containerAttr:50, classTitle:56, docTitle:30, host:5 };
+  var TITLE_BLOCK_WORDS = ['首页','登录','注册','登入','退出','搜索','更多','视频','下载','上传','播放','暂停','全屏','弹幕','评论','点赞','投币','收藏','分享','举报','home','login','sign in','sign up','register','logout','search','more','video','download','upload','play','pause','fullscreen','comments',
+  // 播放器控件 / UI 标签：真实站点实测，微博视频页的播放器容器 title 就是「视频播放器」，
+  // 当成标题会存出「视频播放器.mp4」，毫无信息量。
+  '视频播放器','播放器','正在加载','加载完成','静音','当前时间','时长',
+  '媒体流类型','全屏播放','player','video player','loading','mute','muted',
+  'play','pause','fullscreen','media stream type','duration'];
   var TITLE_TEXT_MAX = 160;
   var TITLE_MAX_LEN = 120;
 
@@ -163,6 +168,39 @@ object VideoDetector {
     if(!t) return true;
     for(var i=0;i<TITLE_BLOCK_WORDS.length;i++) if(t===TITLE_BLOCK_WORDS[i]) return true;
     return false;
+  }
+  // 相对时间（刚刚 / 3 分钟前 / 2 hours ago …）：出现在文字开头说明这是
+  // 「发布于 xx」这类元数据，不是标题。
+  var TITLE_REL_TIME_HEAD = /^(刚刚|刚才|今天|昨天|前天|\d+\s*(秒|分钟|分|小时|天|周|个?月|年)前|ago\b|just now|\d+\s*(seconds?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?)\s+ago\b)/i;
+  var TITLE_REL_TIME_ANY = /(刚刚|\d+\s*(秒|分钟|分|小时|天|周|个?月|年)前|just now|\d+\s*(seconds?|minutes?|mins?|hours?|hrs?|days?|weeks?)\s+ago\b)/i;
+  function isRelativeTimeText(text){
+    var t=normTitle(text);
+    if(!t) return false;
+    return TITLE_REL_TIME_HEAD.test(t);
+  }
+  function containsRelativeTime(text){
+    var t=normTitle(text);
+    if(!t) return false;
+    return TITLE_REL_TIME_ANY.test(t);
+  }
+  // 从一段描述文字里取「像标题」的部分：优先首句，其次按逗号切，最多 max 字。
+  function titleFromDescription(text,max){
+    var t=normTitle(text);
+    if(!t) return '';
+    var lim=max||40;
+    // 正文后面常跟着「作者名 + 链接」（真实站点实测微博视频页：
+    // 「小猫会用手探主人鼻息 http://t.cn/AXQODGCR 都是猫狗5」），链接之前的才是标题
+    var link=t.match(/^([^\s]{1,120}?)\s*(https?:\/\/|www\.)\S+/i);
+    if(link&&link[1]) t=link[1].trim();
+    var sent=t.match(/^[\s\S]{0,200}?[。！？!?；;…]/);
+    if(sent) t=sent[0].replace(/[。！？!?；;…\s]+$/,'');
+    if(t.length>lim){
+      // 贪婪匹配：取窗口内**最后一个**逗号/顿号，保留尽可能多的正文。
+      // （惰性匹配会取第一个逗号，「当你意识到，人生本来…」会被砍成「当你意识到」。）
+      var part=t.slice(0,lim).match(/^[\s\S]*[，,、]/);
+      t=(part?part[0]:t.slice(0,lim)).replace(/[，,、\s]+$/,'');
+    }
+    return t.slice(0,lim);
   }
   function pickTitle(cands,host,siteNames,fallback){
     var names=[];
@@ -243,12 +281,48 @@ object VideoDetector {
     if(after) return {el:after,relation:'after'};
     return null;
   }
-  function classTitleText(container,videoEl){
+  // 播放器自己的 UI 文字（控件、菜单、弹窗）永远不是标题
+  function isInsidePlayer(el,videoRoot){
+    if(!el||!videoRoot) return false;
+    try{ return videoRoot.contains(el); }catch(e){ return false; }
+  }
+  // 视频附近的描述/正文文本：社交站点（微博等）没有真正的标题元素，
+  // 视频的说明文字就在播放器旁边。返回「像标题」的部分（首句，最多 40 字）。
+  function descriptionCandidate(container,videoRoot){
+    var nodes=null;
+    try{ nodes=container.querySelectorAll('[class*="desc"], [class*="caption"], [class*="summary"], [class*="intro"], [class*="abstract"], [class*="content"], [class*="text"]'); }catch(e){ return ''; }
+    if(!nodes||!nodes.length) return '';
+    var best='';
+    for(var i=0;i<nodes.length;i++){
+      var n=nodes[i];
+      if(!n||n.nodeType!==1) continue;
+      // 注意：这里**不能**排除播放器内部的元素 —— 微博视频页的文案就显示在
+      // 播放器浮层里。播放器的控件文字靠下面的 class 规则排除（control/menu/dialog…）。
+      var cls='';
+      try{ cls=(typeof n.className==='string'?n.className:'')+' '+(n.id||''); }catch(e){ cls=''; }
+      // 排除播放器控件 / 按钮 / 图标等 UI 元素
+      // （微博的 vjs-control-text 就是这类，否则会抽出「正在加载 视频播放器。」）
+      if(/control|btn|button|label|icon|menu|toolbar|player|count|time|meta|tag|dialog|modal|tip|tooltip|hint|alert|toast/i.test(cls)) continue;
+      var t='';
+      try{ t=normTitle(n.textContent||''); }catch(e){ t=''; }
+      var len=t.length;
+      if(len<20||len>400) continue;
+      if(len>best.length) best=t;
+    }
+    return best?titleFromDescription(best,40):'';
+  }
+  function classTitleText(container,videoEl,videoRoot){
     var nodes=null;
     try{ nodes=container.querySelectorAll('[class*="title"], [class*="Title"], [class*="name"], [class*="Name"], [class*="heading"], [class*="subject"]'); }catch(e){ return ''; }
     if(!nodes||!nodes.length) return '';
     for(var i=0;i<nodes.length;i++){
       var n=nodes[i]; if(!n||n.nodeType!==1) continue;
+      if(isInsidePlayer(n,videoRoot)) continue;
+      var cls='';
+      try{ cls=(typeof n.className==='string'?n.className:'')+' '+(n.id||''); }catch(e){ cls=''; }
+      // 排除「下一个视频 / 推荐视频 / 相关推荐」这类**别的视频**的标题元素
+      // （真实站点实测微博视频页的 wbpv-next-video-name 是「下一个视频」的作者名）
+      if(/next|prev|recommend|related|others|similar|more/i.test(cls)) continue;
       try{ if(videoEl&&n.contains(videoEl)) continue; }catch(e){}
       var inner=null;
       try{ inner=n.querySelector('[class*="title"], [class*="Title"], [class*="name"], [class*="Name"]'); }catch(e){ inner=null; }
@@ -276,6 +350,7 @@ object VideoDetector {
     var cands=[];
     var own=['title','data-title','data-video-title','data-name','aria-label'];
     for(var i=0;i<own.length;i++){ var t=attrText(v,own[i]); if(t) cands.push({text:t,score:TITLE_SCORE.elementAttr}); }
+    var videoRoot=v.parentElement||null;
     var node=v.parentElement, depth=1;
     // 深度上限 12：真实站点里 <h1> 往往在好几层之外
     // （Wikimedia 文件页：video → span → div#file → div#mw-content-text →
@@ -287,13 +362,26 @@ object VideoDetector {
         if(ca) cands.push({text:ca,score:TITLE_SCORE.containerAttr-depth*2});
         var h=nearestHeading(node,v);
         if(h){
+          var raw='';
+          try{ raw=normTitle(h.el.textContent||''); }catch(e){ raw=''; }
           var ht=cleanText(h.el,120);
-          if(ht){
+          // 「1分钟前 来自 华为Mate XT 非凡大师」这类是发布元数据，不是标题 → 直接丢
+          if(ht&&!isRelativeTimeText(raw)){
             var base=h.relation==='before'?TITLE_SCORE.heading:TITLE_SCORE.headingAfter;
-            cands.push({text:ht,source:'heading',score:base-depth*(h.relation==='before'?3:2)});
+            var sc=base-depth*(h.relation==='before'?3:2);
+            // 短标题 + 父容器里有相对时间 → 是「作者名 + 时间」的署名栏，不是视频名
+            // （真实站点实测：微博博文页的 <h3> 是博主昵称）
+            if(h.relation==='before'&&ht.length<=6){
+              var ptext='';
+              try{ var pe=h.el.parentElement; ptext=pe?normTitle(pe.textContent||''):''; }catch(e){ ptext=''; }
+              if(containsRelativeTime(ptext)) sc=TITLE_SCORE.headingByline;
+            }
+            cands.push({text:ht,source:'heading',score:sc});
           }
         }
-        if(depth<=3){ var ct=classTitleText(node,v); if(ct) cands.push({text:ct,score:TITLE_SCORE.classTitle-depth*2}); }
+        // 描述/正文文本：社交站点的视频说明就在播放器旁边
+        if(depth<=5){ var dt=descriptionCandidate(node,videoRoot); if(dt) cands.push({text:dt,source:'desc',score:TITLE_SCORE.desc-depth}); }
+        if(depth<=3){ var ct=classTitleText(node,v,videoRoot); if(ct) cands.push({text:ct,source:'classTitle',score:TITLE_SCORE.classTitle-depth*2}); }
       }
       node=node.parentElement; depth++;
     }
