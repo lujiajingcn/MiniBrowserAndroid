@@ -202,6 +202,18 @@ object VideoDetector {
     }
     return t.slice(0,lim);
   }
+  // 文本是否像「类名 / 标识符」而不是人话标题。
+  // 真实站点实测（微博首页）：video.js 字幕设置面板里 <select> 的选项文字
+  // （White/Black/Red/Green/Blue/Yellow/Magenta）拼在一起就成了
+  // 「ColorWhiteBlackRedGreenBlueYellowMagenta」，被当成描述文案取了进去。
+  function looksLikeIdentifier(text){
+    var t=normTitle(text);
+    if(!t) return true;
+    if(/\s/.test(t)) return false;        // 有空白 → 是句子
+    if(t.length<16) return false;           // 太短，不可能是类名
+    if(!/^[A-Za-z]+$/.test(t)) return false; // 含数字/符号 → 不是纯类名
+    return /[a-z][A-Z]/.test(t);            // 内部大写 → CamelCase 拼接
+  }
   function pickTitle(cands,host,siteNames,fallback){
     var names=[];
     if(host) names.push(String(host));
@@ -217,6 +229,7 @@ object VideoDetector {
       if(!t) continue;
       if(isSiteOnly(t,names)) continue;
       if(isBlockWord(t)) continue;
+      if(looksLikeIdentifier(t)) continue;
       var sc=typeof c.score==='number'?c.score:0;
       var src=c.source||'';
       if(!best||sc>best.score) best={text:t,source:src,score:sc};
@@ -281,6 +294,61 @@ object VideoDetector {
     if(after) return {el:after,relation:'after'};
     return null;
   }
+  // 元素是否「看得见」：隐藏的播放器面板里的文字不能当标题
+  // （video.js 的字幕设置弹窗：display:none，矩形宽高都是 0）
+  function elVisible(el){
+    if(!el) return false;
+    try{
+      if(el.isConnected===false) return false;
+      var r=el.getBoundingClientRect();
+      if(!r||(r.width<=0&&r.height<=0)) return false;
+      var view=(el.ownerDocument&&el.ownerDocument.defaultView)||window;
+      if(view&&typeof view.getComputedStyle==='function'){
+        var cs=view.getComputedStyle(el);
+        if(cs){
+          if(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse') return false;
+          if(parseFloat(cs.opacity||'1')===0) return false;
+        }
+      }
+      return true;
+    }catch(e){ return true; }
+  }
+  // 候选元素与视频是否「横向对齐」：完全不在视频所在那一列的（侧栏）不是标题。
+  // 真实站点实测：微博首页左栏的 <h3>自定义分组</h3> 在文档顺序上排在视频前面，
+  // 于是被当成了视频的标题，但它在左栏、视频在中间内容栏，两者横向不重叠。
+  function horizontallyAligned(el,videoEl){
+    if(!el||!videoEl) return true;
+    try{
+      var a=el.getBoundingClientRect(), b=videoEl.getBoundingClientRect();
+      if(!a||!b) return true;
+      if(b.width<=0||b.height<=0) return true; // 视频还没布局出来，判不了就放行
+      var tol=8;
+      return a.left<=b.right+tol && a.right+tol>=b.left;
+    }catch(e){ return true; }
+  }
+  // 候选元素与视频的「最近公共祖先」离视频有多远（层数）：越小越贴近这个视频。
+  // 真实站点实测（微博首页信息流）：本帖正文 → 8；旁边帖子的正文 → 13。
+  function caDepthFromVideo(el,videoEl){
+    if(!el||!videoEl) return 40;
+    var chain=[]; var n=el; var guard=0;
+    while(n&&n.nodeType===1&&guard++<60){ chain.push(n); n=n.parentElement; }
+    var d=0; n=videoEl; guard=0;
+    while(n&&n.nodeType===1&&guard++<60){
+      if(chain.indexOf(n)>=0) return d;
+      n=n.parentElement; d++;
+    }
+    return 40;
+  }
+  // 候选元素是否与视频「同块」：祖先里必须有一个（6 层以内）包含这个视频
+  function sameBlockWithVideo(el,videoEl){
+    if(!el||!videoEl) return false;
+    var node=el; var level=0;
+    while(node&&node.nodeType===1&&level<6){
+      try{ if(node.contains&&node.contains(videoEl)) return true; }catch(e){}
+      node=node.parentElement; level++;
+    }
+    return false;
+  }
   // 播放器自己的 UI 文字（控件、菜单、弹窗）永远不是标题
   function isInsidePlayer(el,videoRoot){
     if(!el||!videoRoot) return false;
@@ -288,11 +356,11 @@ object VideoDetector {
   }
   // 视频附近的描述/正文文本：社交站点（微博等）没有真正的标题元素，
   // 视频的说明文字就在播放器旁边。返回「像标题」的部分（首句，最多 40 字）。
-  function descriptionCandidate(container,videoRoot){
+  function descriptionCandidate(container,videoRoot,videoEl){
     var nodes=null;
     try{ nodes=container.querySelectorAll('[class*="desc"], [class*="caption"], [class*="summary"], [class*="intro"], [class*="abstract"], [class*="content"], [class*="text"]'); }catch(e){ return ''; }
-    if(!nodes||!nodes.length) return '';
-    var best='';
+    if(!nodes||!nodes.length) return null;
+    var best=''; var bestEl=null;
     for(var i=0;i<nodes.length;i++){
       var n=nodes[i];
       if(!n||n.nodeType!==1) continue;
@@ -303,13 +371,18 @@ object VideoDetector {
       // 排除播放器控件 / 按钮 / 图标等 UI 元素
       // （微博的 vjs-control-text 就是这类，否则会抽出「正在加载 视频播放器。」）
       if(/control|btn|button|label|icon|menu|toolbar|player|count|time|meta|tag|dialog|modal|tip|tooltip|hint|alert|toast/i.test(cls)) continue;
+      // 隐藏的面板里的文字不是标题（见 elVisible 注释里的真实案例）
+      if(!elVisible(n)) continue;
+      // 不在视频所在那一列的（侧栏等）不算标题
+      if(!horizontallyAligned(n,videoEl)) continue;
       var t='';
       try{ t=normTitle(n.textContent||''); }catch(e){ t=''; }
       var len=t.length;
       if(len<20||len>400) continue;
-      if(len>best.length) best=t;
+      if(!bestEl||len>best.length){ best=t; bestEl=n; }
     }
-    return best?titleFromDescription(best,40):'';
+    if(!best) return null;
+    return {text:titleFromDescription(best,40), el:bestEl};
   }
   function classTitleText(container,videoEl,videoRoot){
     var nodes=null;
@@ -318,6 +391,9 @@ object VideoDetector {
     for(var i=0;i<nodes.length;i++){
       var n=nodes[i]; if(!n||n.nodeType!==1) continue;
       if(isInsidePlayer(n,videoRoot)) continue;
+      if(!elVisible(n)) continue;
+      if(!sameBlockWithVideo(n,videoEl)) continue;
+      if(!horizontallyAligned(n,videoEl)) continue;
       var cls='';
       try{ cls=(typeof n.className==='string'?n.className:'')+' '+(n.id||''); }catch(e){ cls=''; }
       // 排除「下一个视频 / 推荐视频 / 相关推荐」这类**别的视频**的标题元素
@@ -328,9 +404,9 @@ object VideoDetector {
       try{ inner=n.querySelector('[class*="title"], [class*="Title"], [class*="name"], [class*="Name"]'); }catch(e){ inner=null; }
       if(inner) continue;
       var t=cleanText(n,100);
-      if(t&&t.length>=2) return t;
+      if(t&&t.length>=2) return {text:t, el:n};
     }
-    return '';
+    return null;
   }
   function metaContent(doc,names){
     if(!doc) return '';
@@ -361,14 +437,18 @@ object VideoDetector {
         var ca=attrText(node,'title')||attrText(node,'aria-label');
         if(ca) cands.push({text:ca,score:TITLE_SCORE.containerAttr-depth*2});
         var h=nearestHeading(node,v);
-        if(h){
+        // 必须与视频同块、且在同一列：否则会取到别的区块的标题
+        // （微博左侧导航的 <h3>自定义分组</h3>）
+        if(h&&sameBlockWithVideo(h.el,v)&&horizontallyAligned(h.el,v)){
           var raw='';
           try{ raw=normTitle(h.el.textContent||''); }catch(e){ raw=''; }
           var ht=cleanText(h.el,120);
           // 「1分钟前 来自 华为Mate XT 非凡大师」这类是发布元数据，不是标题 → 直接丢
           if(ht&&!isRelativeTimeText(raw)){
             var base=h.relation==='before'?TITLE_SCORE.heading:TITLE_SCORE.headingAfter;
-            var sc=base-depth*(h.relation==='before'?3:2);
+            // 距离用「最近公共祖先离视频有多远」：同一区块里的标题才拿得到高分
+            var hDist=Math.max(depth,caDepthFromVideo(h.el,v));
+            var sc=base-hDist*(h.relation==='before'?3:2);
             // 短标题 + 父容器里有相对时间 → 是「作者名 + 时间」的署名栏，不是视频名
             // （真实站点实测：微博博文页的 <h3> 是博主昵称）
             if(h.relation==='before'&&ht.length<=6){
@@ -380,8 +460,8 @@ object VideoDetector {
           }
         }
         // 描述/正文文本：社交站点的视频说明就在播放器旁边
-        if(depth<=5){ var dt=descriptionCandidate(node,videoRoot); if(dt) cands.push({text:dt,source:'desc',score:TITLE_SCORE.desc-depth}); }
-        if(depth<=3){ var ct=classTitleText(node,v,videoRoot); if(ct) cands.push({text:ct,source:'classTitle',score:TITLE_SCORE.classTitle-depth*2}); }
+        if(depth<=10){ var dt=descriptionCandidate(node,videoRoot,v); if(dt) cands.push({text:dt.text,source:'desc',score:TITLE_SCORE.desc-Math.max(depth,caDepthFromVideo(dt.el,v))}); }
+        if(depth<=6){ var ct=classTitleText(node,v,videoRoot); if(ct) cands.push({text:ct.text,source:'classTitle',score:TITLE_SCORE.classTitle-Math.max(depth,caDepthFromVideo(ct.el,v))*2}); }
       }
       node=node.parentElement; depth++;
     }
